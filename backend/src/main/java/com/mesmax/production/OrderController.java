@@ -16,6 +16,7 @@ import com.mesmax.mapper.MdRoutingMapper;
 import com.mesmax.mapper.ProdDispatchMapper;
 import com.mesmax.mapper.ProdOrderMapper;
 import com.mesmax.mapper.ProdOrderStepMapper;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.math.BigDecimal;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /** 生产订单（车间工单）：下达、展开工序、齐套检查、执行跟踪。 */
@@ -66,7 +68,8 @@ public class OrderController extends BaseCrudController<ProdOrder> {
             order.setOrderNo(CodeGen.next("WO"));
         }
         fillProduct(order);
-        if (order.getStatus() == null) order.setStatus("RELEASED");
+        // 新工单必须从「待下达（PENDING）」开始：否则请求体里塞一个 FINISHED 就能直接跳过生产流程
+        order.setStatus("PENDING");
         if (order.getFinishedQty() == null) order.setFinishedQty(BigDecimal.ZERO);
         if (order.getQualifiedQty() == null) order.setQualifiedQty(BigDecimal.ZERO);
         if (order.getDefectQty() == null) order.setDefectQty(BigDecimal.ZERO);
@@ -84,6 +87,66 @@ public class OrderController extends BaseCrudController<ProdOrder> {
     protected void beforeUpdate(ProdOrder order) {
         fillProduct(order);
         if (order.getPriority() != null) order.setPriorityScore(scoreOf(order.getPriority()));
+        /*
+         * 通用保存接口同样可以改 status：必须走与 /order/status 相同的状态机校验，
+         * 否则「把在制工单直接写成 FINISHED」可以绕过 /order/status 的拦截。
+         * 前端编辑表单会原样回传当前状态，状态未变化时直接放行。
+         */
+        if (order.getId() != null && order.getStatus() != null) {
+            ProdOrder old = mapper.selectById(order.getId());
+            if (old != null && !order.getStatus().equals(old.getStatus())) {
+                applyStatusChange(old, order.getStatus());
+            }
+        }
+    }
+
+    /** 工单状态机校验 + 取消时的在制任务清理。 */
+    private void applyStatusChange(ProdOrder order, String target) {
+        String current = order.getStatus() == null ? "PENDING" : order.getStatus();
+        if ("FINISHED".equals(target)) {
+            throw new BizException("FINISHED 状态由报工 / 检验自动计算，不能手工设置");
+        }
+        if (target.equals(current)) return;
+        if ("FINISHED".equals(current) || "CANCELED".equals(current)) {
+            throw new BizException(BizException.CONFLICT, "工单 " + order.getOrderNo() + " 已是「"
+                    + current + "」状态，不能再变更");
+        }
+        Set<String> allowed = switch (current) {
+            case "PENDING" -> Set.of("RELEASED", "HOLD", "CANCELED");
+            case "RELEASED" -> Set.of("SCHEDULED", "IN_PROGRESS", "HOLD", "CANCELED");
+            case "SCHEDULED" -> Set.of("IN_PROGRESS", "HOLD", "CANCELED");
+            case "IN_PROGRESS" -> Set.of("HOLD", "CANCELED");
+            case "HOLD" -> Set.of("RELEASED", "SCHEDULED", "IN_PROGRESS", "CANCELED");
+            default -> Set.of();
+        };
+        if (!allowed.contains(target)) {
+            throw new BizException(BizException.CONFLICT, "工单状态不能从「" + current + "」变更为「" + target + "」");
+        }
+        if ("CANCELED".equals(target)) cancelOpenWork(order);
+    }
+
+    /** 取消工单：拒绝仍在加工的工序；把未完工工序与未结束派工单一并取消，终端与看板不再显示。 */
+    private void cancelOpenWork(ProdOrder order) {
+        Long active = stepMapper.selectCount(new QueryWrapper<ProdOrderStep>()
+                .eq("order_id", order.getId()).in("status", List.of("RUNNING", "INSPECTING")));
+        if (active != null && active > 0) {
+            throw new BizException(BizException.CONFLICT, "工单仍有在制工序，不能取消");
+        }
+        Long runningDispatch = dispatchMapper.selectCount(new QueryWrapper<ProdDispatch>()
+                .eq("order_id", order.getId()).eq("status", "RUNNING"));
+        if (runningDispatch != null && runningDispatch > 0) {
+            throw new BizException(BizException.CONFLICT, "工单仍有加工中的派工单，不能取消");
+        }
+        for (ProdOrderStep s : stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
+                .eq("order_id", order.getId()).notIn("status", List.of("FINISHED", "CANCELED")))) {
+            s.setStatus("CANCELED");
+            stepMapper.updateById(s);
+        }
+        for (ProdDispatch d : dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
+                .eq("order_id", order.getId()).in("status", List.of("DISPATCHED", "RECEIVED")))) {
+            d.setStatus("CANCELED");
+            dispatchMapper.updateById(d);
+        }
     }
 
     /** 依据产品物料带出产品编码/名称/规格，并在未指定时自动匹配工艺路线。 */
@@ -96,8 +159,13 @@ public class OrderController extends BaseCrudController<ProdOrder> {
             order.setProductSpec(mat.getSpec());
         }
         if (order.getRoutingId() == null) {
-            MdRouting r = routingMapper.selectOne(new QueryWrapper<MdRouting>()
-                    .eq("product_mat_id", order.getProductMatId()).last("limit 1"));
+            // 明确启用的最新版本优先；空状态只作为历史兼容数据兜底，不能压过启用版本
+            List<MdRouting> routes = routingMapper.selectList(new QueryWrapper<MdRouting>()
+                    .eq("product_mat_id", order.getProductMatId())
+                    .and(w -> w.eq("status", 1).or().isNull("status"))
+                    .orderByDesc("id"));
+            MdRouting r = routes.stream().filter(x -> Integer.valueOf(1).equals(x.getStatus())).findFirst()
+                    .orElse(routes.isEmpty() ? null : routes.get(0));
             if (r != null) order.setRoutingId(r.getId());
         }
     }
@@ -125,7 +193,8 @@ public class OrderController extends BaseCrudController<ProdOrder> {
         m.put("steps", steps);
         m.put("dispatches", dispatches);
         m.put("progress", order.getPlanQty() == null || order.getPlanQty().doubleValue() == 0 ? 0
-                : Math.min(100, Math.round(order.getFinishedQty().doubleValue() / order.getPlanQty().doubleValue() * 100)));
+                : Math.min(100, Math.round((order.getFinishedQty() == null ? 0 : order.getFinishedQty().doubleValue())
+                / order.getPlanQty().doubleValue() * 100)));
         return R.ok(m);
     }
 
@@ -168,9 +237,15 @@ public class OrderController extends BaseCrudController<ProdOrder> {
 
     /** 变更工单状态（挂起 / 恢复 / 取消）。 */
     @PostMapping("/status/{id}")
+    @Transactional
     public R<Void> changeStatus(@PathVariable Long id, @RequestParam String status) {
         ProdOrder order = mapper.selectById(id);
         if (order == null) throw new BizException("订单不存在");
+        List<String> allowed = List.of("PENDING", "RELEASED", "SCHEDULED", "IN_PROGRESS", "HOLD", "CANCELED");
+        if (!allowed.contains(status)) {
+            throw new BizException("不支持的工单状态：" + status + "（FINISHED 由报工自动计算）");
+        }
+        applyStatusChange(order, status);
         order.setStatus(status);
         mapper.updateById(order);
         return R.ok("状态已更新为 " + status, null);
@@ -221,7 +296,8 @@ public class OrderController extends BaseCrudController<ProdOrder> {
              */
             double plan = o.getPlanQty() == null ? 0 : o.getPlanQty().doubleValue();
             m.put("progress", steps.isEmpty() ? 0 : Math.round(done * 100.0 / steps.size()));
-            m.put("qtyProgress", plan == 0 ? 0 : Math.min(100, Math.round(o.getFinishedQty().doubleValue() / plan * 100)));
+            m.put("qtyProgress", plan == 0 ? 0
+                    : Math.min(100, Math.round((o.getFinishedQty() == null ? 0 : o.getFinishedQty().doubleValue()) / plan * 100)));
             list.add(m);
         }
         return R.ok(list);

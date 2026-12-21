@@ -153,6 +153,9 @@ public class StopController extends BaseCrudController<ProdStopRecord> {
     public R<ProdStopRecord> close(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
         ProdStopRecord s = mapper.selectById(id);
         if (s == null) throw new BizException("停机记录不存在");
+        if (s.getEndTime() != null || "已关闭".equals(s.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "该停机记录已结束，请勿重复关闭");
+        }
         s.setEndTime(LocalDateTime.now());
         if (body != null && body.get("remark") != null) s.setRemark(String.valueOf(body.get("remark")));
         s.setStatus("已关闭");

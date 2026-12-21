@@ -1,10 +1,14 @@
 package com.mesmax.production;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.mesmax.board.LiveState;
+import com.mesmax.board.MachineStateRegistry;
 import com.mesmax.common.BizException;
 import com.mesmax.common.CodeGen;
+import com.mesmax.common.UserContext;
 import com.mesmax.entity.*;
 import com.mesmax.mapper.*;
+import com.mesmax.quality.QcInspectionTemplates;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -48,6 +52,9 @@ public class ProductionService {
     private final TraceSnMapper snMapper;
     private final TraceLogMapper traceLogMapper;
     private final ToolLedgerMapper toolMapper;
+    private final QcInspectionMapper qcInspectionMapper;
+    private final QcInspectionItemMapper qcInspectionItemMapper;
+    private final MachineStateRegistry machineStateRegistry;
 
     public ProductionService(ProdOrderMapper orderMapper, ProdOrderStepMapper stepMapper,
                              ProdDispatchMapper dispatchMapper, ProdTaskReportMapper reportMapper,
@@ -57,7 +64,9 @@ public class ProductionService {
                              MdMaterialMapper materialMapper, MdMachineMapper machineMapper,
                              MdEmployeeMapper employeeMapper, MdShiftMapper shiftMapper,
                              TraceSnMapper snMapper, TraceLogMapper traceLogMapper,
-                             ToolLedgerMapper toolMapper) {
+                             ToolLedgerMapper toolMapper, QcInspectionMapper qcInspectionMapper,
+                             QcInspectionItemMapper qcInspectionItemMapper,
+                             MachineStateRegistry machineStateRegistry) {
         this.orderMapper = orderMapper;
         this.stepMapper = stepMapper;
         this.dispatchMapper = dispatchMapper;
@@ -75,6 +84,9 @@ public class ProductionService {
         this.snMapper = snMapper;
         this.traceLogMapper = traceLogMapper;
         this.toolMapper = toolMapper;
+        this.qcInspectionMapper = qcInspectionMapper;
+        this.qcInspectionItemMapper = qcInspectionItemMapper;
+        this.machineStateRegistry = machineStateRegistry;
     }
 
     // ==================================================================
@@ -141,8 +153,12 @@ public class ProductionService {
             stepMapper.insert(st);
             n++;
         }
-        order.setPlanEnd(cursor);
-        orderMapper.updateById(order);
+        // plan_end 是计划员录入的交期，展开工序时不能拿排产游标覆盖它；
+        // 只有历史数据完全没有交期时才补一个兜底值
+        if (order.getPlanEnd() == null) {
+            order.setPlanEnd(cursor);
+            orderMapper.updateById(order);
+        }
         return n;
     }
 
@@ -298,12 +314,16 @@ public class ProductionService {
 
     @Transactional
     public ProdDispatch createDispatch(Long stepId, Long machineId, Long employeeId, Long shiftId, BigDecimal planQty) {
-        ProdOrderStep step = stepMapper.selectById(stepId);
+        // 锁工序行，避免两个并发派工请求同时通过「无未关闭派工单」检查
+        ProdOrderStep step = stepMapper.selectOne(new QueryWrapper<ProdOrderStep>()
+                .eq("id", stepId).last("FOR UPDATE"));
         if (step == null) throw new BizException("工序任务不存在");
         ProdOrder order = requireOrder(step.getOrderId());
-        if (!"PENDING".equals(step.getStatus())) {
+        // DISPATCHED 可能来自排产（自动排产 / 手动指派，只分配了机台与时间、还没有派工单），
+        // 是否已派工以下面的「未关闭派工单」检查为准，而不是只看工序状态
+        if (!"PENDING".equals(step.getStatus()) && !"DISPATCHED".equals(step.getStatus())) {
             throw new BizException(BizException.CONFLICT, "工序「" + step.getProcName() + "」当前状态为「"
-                    + step.getStatus() + "」，只有待派工（PENDING）的工序才能派工");
+                    + step.getStatus() + "」，只有待派工或已排产的工序才能派工");
         }
         Long open = dispatchMapper.selectCount(new QueryWrapper<ProdDispatch>()
                 .eq("step_id", stepId).in("status", List.of("DISPATCHED", "RECEIVED", "RUNNING")));
@@ -358,11 +378,18 @@ public class ProductionService {
 
     @Transactional
     public void receiveDispatch(Long dispatchId) {
-        ProdDispatch d = dispatchMapper.selectById(dispatchId);
-        if (d == null) throw new BizException("派工单不存在");
+        ProdDispatch d = lockDispatch(dispatchId);
         if ("FINISHED".equals(d.getStatus()) || "CANCELED".equals(d.getStatus())) {
             throw new BizException(BizException.CONFLICT, "派工单 " + d.getDispatchNo() + " 已是「"
                     + d.getStatus() + "」状态，不能再接单");
+        }
+        if ("RUNNING".equals(d.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "派工单 " + d.getDispatchNo() + " 已开工，不能退回待接单");
+        }
+        if ("RECEIVED".equals(d.getStatus())) return;
+        if (!"DISPATCHED".equals(d.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "派工单 " + d.getDispatchNo() + " 当前状态为「"
+                    + d.getStatus() + "」，不能接单");
         }
         d.setStatus("RECEIVED");
         d.setReceiveTime(LocalDateTime.now());
@@ -383,11 +410,26 @@ public class ProductionService {
      */
     @Transactional
     public Map<String, Object> startWork(Long dispatchId, String ncProgramNo) {
-        ProdDispatch d = requireDispatch(dispatchId);
+        ProdDispatch d = lockDispatch(dispatchId);
+        // 先锁机台行再做「同机是否已有 RUNNING 派工单」检查，把并发开工串行化；
+        // 只在应用内做 count 再 update 会让两张并发请求同时通过检查（实测 6 张同机派工全部开工成功）
+        lockMachine(d.getMachineId());
         ProdOrderStep step = stepMapper.selectById(d.getStepId());
         if (step == null) throw new BizException("工序任务不存在");
         ProdOrder order = requireOrder(d.getOrderId());
         requireReportable(d, step, order);
+        if ("RUNNING".equals(d.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "派工单 " + d.getDispatchNo() + " 已开工，请勿重复开工");
+        }
+        if ("INSPECTING".equals(step.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "工序「" + step.getProcName() + "」正在检验中，不能重复开工");
+        }
+        if (ncProgramNo != null && !ncProgramNo.isBlank()
+                && step.getNcProgramNo() != null && !step.getNcProgramNo().equals(ncProgramNo)) {
+            throw new BizException("程序号校验不通过：工艺要求 " + step.getNcProgramNo()
+                    + "，机床实际执行 " + ncProgramNo + "。请确认后再开工。");
+        }
+        assertMachineFree(d.getMachineId(), d.getId(), d.getMachineCode());
         LocalDateTime now = LocalDateTime.now();
 
         d.setStatus("RUNNING");
@@ -397,10 +439,6 @@ public class ProductionService {
         step.setStatus("RUNNING");
         if (step.getActualStart() == null) step.setActualStart(now);
         if (ncProgramNo != null && !ncProgramNo.isBlank()) {
-            if (step.getNcProgramNo() != null && !step.getNcProgramNo().equals(ncProgramNo)) {
-                throw new BizException("程序号校验不通过：工艺要求 " + step.getNcProgramNo()
-                        + "，机床实际执行 " + ncProgramNo + "。请确认后再开工。");
-            }
             step.setNcProgramNo(ncProgramNo);
         }
         stepMapper.updateById(step);
@@ -441,11 +479,26 @@ public class ProductionService {
      */
     @Transactional
     public Map<String, Object> reportWork(ReportRequest req, boolean finish) {
-        ProdDispatch d = requireDispatch(req.dispatchId());
+        ProdDispatch d = lockDispatch(req.dispatchId());
+        lockMachine(d.getMachineId());
         ProdOrderStep step = stepMapper.selectById(d.getStepId());
+        if (step == null) throw new BizException(BizException.NOT_FOUND, "工序任务不存在");
         ProdOrder order = requireOrder(d.getOrderId());
         requireReportable(d, step, order);
         LocalDateTime now = LocalDateTime.now();
+        /*
+         * 报工也会把工序推进到 RUNNING（见下方 step.setStatus("RUNNING")），
+         * 因此必须和开工走同一套「一台机同一时刻只有一张 RUNNING 派工单」约束，
+         * 否则可以先在另一张派工单上开工，再对这台机上的其它派工单报工绕过互斥。
+         */
+        boolean alreadyRunning = "RUNNING".equals(d.getStatus());
+        if (!alreadyRunning) {
+            assertMachineFree(d.getMachineId(), d.getId(), d.getMachineCode());
+            d.setStatus("RUNNING");
+            if (d.getReceiveTime() == null) d.setReceiveTime(now);
+            dispatchMapper.updateById(d);
+            if (step.getActualStart() == null) step.setActualStart(now);
+        }
 
         BigDecimal qty = nzBd(req.qty());
         BigDecimal defect = nzBd(req.defectQty());
@@ -551,6 +604,11 @@ public class ProductionService {
             dispatchMapper.updateById(d);
             writeStatusLog(d.getMachineId(), d.getMachineCode(), "IDLE",
                     "完工：" + d.getOrderNo() + " " + d.getProcName(), d.getOrderNo(), step.getNcProgramNo());
+            // 检验工序报满后工序停在 INSPECTING，必须有一张关联该工序的终检单，
+            // 质检判定合格才能放行工序并联动工单完工；否则检验工序永远没有入口可判
+            if (nz(step.getIsInspection()) == 1) {
+                createFinalInspection(order, step, d, now);
+            }
         }
 
         // ---- 追溯记录联动 ----
@@ -733,6 +791,14 @@ public class ProductionService {
             });
             machineMapper.updateById(m);
         }
+        // 同步看板内存态：否则终端/报工写入的状态会在模拟器下一次跃迁时被旧状态覆盖
+        LiveState live = machineStateRegistry.get(machineId);
+        if (live != null) {
+            live.setStatus(status);
+            live.setStatusSince(now);
+            live.setStatusReason(reason);
+            if ("ALARM".equals(status)) live.setAlarmCode(reason);
+        }
     }
 
     // ==================================================================
@@ -745,18 +811,28 @@ public class ProductionService {
         List<Map<String, Object>> items = new ArrayList<>();
         boolean ready = true;
 
-        MdBom bom = bomMapper.selectOne(new QueryWrapper<MdBom>()
-                .eq("product_mat_id", order.getProductMatId()).last("limit 1"));
+        // 多版本 BOM 并存时：明确启用的最新版本优先，空状态视为历史兼容数据，
+        // 只有在没有任何启用版本时才回退使用，不能被更新的空状态版本压过启用版本
+        List<MdBom> boms = bomMapper.selectList(new QueryWrapper<MdBom>()
+                .eq("product_mat_id", order.getProductMatId())
+                .and(w -> w.eq("status", 1).or().isNull("status"))
+                .orderByDesc("id"));
+        MdBom bom = boms.stream().filter(b -> Integer.valueOf(1).equals(b.getStatus())).findFirst()
+                .orElse(boms.isEmpty() ? null : boms.get(0));
         if (bom == null) {
+            Long disabledCount = bomMapper.selectCount(new QueryWrapper<MdBom>()
+                    .eq("product_mat_id", order.getProductMatId()));
+            boolean hasDisabled = disabledCount != null && disabledCount > 0;
             // 用 LinkedHashMap 而不是 Map.of：Map.of 不允许 null 值，
             // 一旦工单的产品/单号有历史空值就会直接抛 NPE（500），把「没维护 BOM」变成接口报错
             Map<String, Object> noBom = new LinkedHashMap<>();
             noBom.put("orderNo", order.getOrderNo());
             noBom.put("productName", order.getProductName());
             noBom.put("hasBom", false);
-            noBom.put("ready", true);
+            noBom.put("ready", false);
             noBom.put("items", items);
-            noBom.put("message", "该产品未维护 BOM，仅作毛坯库存核对");
+            noBom.put("message", hasDisabled ? "该产品只有停用状态的 BOM，请先启用后再做齐套检查"
+                    : "该产品未维护 BOM，无法校验齐套");
             return noBom;
         }
         List<MdBomItem> bomItems = bomItemMapper.selectList(new QueryWrapper<MdBomItem>().eq("bom_id", bom.getId()));
@@ -795,6 +871,56 @@ public class ProductionService {
     //  工具
     // ==================================================================
 
+    /** 锁定派工单行（事务内 FOR UPDATE），用于串行化同一派工单的并发操作。 */
+    private ProdDispatch lockDispatch(Long dispatchId) {
+        ProdDispatch d = dispatchMapper.selectOne(new QueryWrapper<ProdDispatch>()
+                .eq("id", dispatchId).last("FOR UPDATE"));
+        if (d == null) throw new BizException(BizException.NOT_FOUND, "派工单不存在：" + dispatchId);
+        return d;
+    }
+
+    /** 锁定机台行（事务内 FOR UPDATE），把同一台机的开工/报工请求串行化。 */
+    private void lockMachine(Long machineId) {
+        if (machineId == null) return;
+        machineMapper.selectOne(new QueryWrapper<MdMachine>().eq("id", machineId).last("FOR UPDATE"));
+    }
+
+    /** 校验机台当前没有其它 RUNNING 派工单；调用前必须已持有 {@link #lockMachine} 行锁。 */
+    private void assertMachineFree(Long machineId, Long excludeDispatchId, String machineCode) {
+        if (machineId == null) return;
+        Long running = dispatchMapper.selectCount(new QueryWrapper<ProdDispatch>()
+                .eq("machine_id", machineId).eq("status", "RUNNING")
+                .ne(excludeDispatchId != null, "id", excludeDispatchId));
+        if (running != null && running > 0) {
+            throw new BizException(BizException.CONFLICT, "机台 " + machineCode
+                    + " 已有正在加工的派工单，请先完工后再开工");
+        }
+    }
+
+    /** 检验工序报满后自动生成终检单（含默认检验项，均为待检）。 */
+    private void createFinalInspection(ProdOrder order, ProdOrderStep step, ProdDispatch d, LocalDateTime now) {
+        QcInspection ins = new QcInspection();
+        ins.setInspNo(CodeGen.next("QC"));
+        ins.setInspType("FINAL");
+        ins.setOrderId(order.getId());
+        ins.setOrderNo(order.getOrderNo());
+        ins.setStepId(step.getId());
+        ins.setProcName(step.getProcName());
+        ins.setMachineId(d.getMachineId());
+        ins.setMachineCode(d.getMachineCode());
+        ins.setProductName(order.getProductName());
+        ins.setSampleQty(1);
+        ins.setQualifiedQty(0);
+        ins.setDefectQty(0);
+        ins.setResult("PENDING");
+        String inspector = UserContext.realName();
+        ins.setInspector(inspector == null ? "待检" : inspector);
+        ins.setInspTime(now);
+        ins.setConclusion("终检检验进行中");
+        qcInspectionMapper.insert(ins);
+        QcInspectionTemplates.insertDefaultItems(qcInspectionItemMapper, ins.getId());
+    }
+
     /**
      * 报工/开工前的前置校验：状态机不允许的操作一律拒绝。
      *
@@ -813,6 +939,9 @@ public class ProductionService {
         }
         if ("CANCELED".equals(step.getStatus())) {
             throw new BizException(BizException.CONFLICT, "工序「" + step.getProcName() + "」已取消");
+        }
+        if ("INSPECTING".equals(step.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "工序「" + step.getProcName() + "」已报满并进入检验，请先完成检验放行");
         }
         if ("FINISHED".equals(order.getStatus()) || "CANCELED".equals(order.getStatus())) {
             throw new BizException(BizException.CONFLICT, "工单 " + order.getOrderNo() + " 已是「"
@@ -870,7 +999,8 @@ public class ProductionService {
         if (s.getStartTime() != null && s.getEndTime() != null) {
             s.setDurationMin(bd(Duration.between(s.getStartTime(), s.getEndTime()).toMinutes()));
         }
-        if (s.getStatus() == null) s.setStatus("已关闭");
+        // 没有结束时间的是「进行中」停机，默认为已关闭会导致后续 /stop/close 被当成重复关闭拒绝
+        if (s.getStatus() == null) s.setStatus(s.getEndTime() == null ? "处理中" : "已关闭");
         return s;
     }
 

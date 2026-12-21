@@ -2,6 +2,7 @@ package com.mesmax.production;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.mesmax.common.BizException;
+import com.mesmax.common.DateTimes;
 import com.mesmax.common.R;
 import com.mesmax.entity.MdMachine;
 import com.mesmax.entity.MdWorkCenter;
@@ -46,8 +47,8 @@ public class ScheduleController {
     @GetMapping("/machineLoad")
     public R<List<Map<String, Object>>> machineLoad(@RequestParam(required = false) String from,
                                                     @RequestParam(required = false) String to) {
-        LocalDateTime f = from == null ? LocalDate.now().atStartOfDay().minusDays(2) : LocalDateTime.parse(from);
-        LocalDateTime t = to == null ? LocalDate.now().plusDays(7).atTime(23, 59, 59) : LocalDateTime.parse(to);
+        LocalDateTime f = from == null ? LocalDate.now().atStartOfDay().minusDays(2) : DateTimes.parse(from);
+        LocalDateTime t = to == null ? LocalDate.now().plusDays(7).atTime(23, 59, 59) : DateTimes.parse(to);
         return R.ok(productionService.machineLoad(f, t));
     }
 
@@ -56,8 +57,8 @@ public class ScheduleController {
     public R<List<Map<String, Object>>> gantt(@RequestParam(required = false) String from,
                                               @RequestParam(required = false) String to,
                                               @RequestParam(required = false) Long machineId) {
-        LocalDateTime f = from == null ? LocalDate.now().atStartOfDay().minusDays(3) : LocalDateTime.parse(from);
-        LocalDateTime t = to == null ? LocalDate.now().plusDays(10).atTime(23, 59, 59) : LocalDateTime.parse(to);
+        LocalDateTime f = from == null ? LocalDate.now().atStartOfDay().minusDays(3) : DateTimes.parse(from);
+        LocalDateTime t = to == null ? LocalDate.now().plusDays(10).atTime(23, 59, 59) : DateTimes.parse(to);
         List<Map<String, Object>> list = productionService.gantt(f, t);
         if (machineId != null) list = list.stream().filter(m -> machineId.equals(m.get("machineId"))).toList();
         return R.ok(list);
@@ -106,7 +107,7 @@ public class ScheduleController {
         List<Long> orderIds = null;
         if (body != null) {
             Object f = body.get("from");
-            if (f != null && !String.valueOf(f).isBlank()) from = LocalDateTime.parse(String.valueOf(f));
+            if (f != null && !String.valueOf(f).isBlank()) from = DateTimes.parse(String.valueOf(f));
             Object ids = body.get("orderIds");
             if (ids instanceof List<?> l) orderIds = l.stream().map(x -> Long.valueOf(String.valueOf(x))).toList();
         }
@@ -125,8 +126,8 @@ public class ScheduleController {
             step.setMachineId(m.getId());
             step.setMachineCode(m.getMacCode());
         }
-        if (body.get("planStart") != null) step.setPlanStart(LocalDateTime.parse(String.valueOf(body.get("planStart"))));
-        if (body.get("planEnd") != null) step.setPlanEnd(LocalDateTime.parse(String.valueOf(body.get("planEnd"))));
+        if (body.get("planStart") != null) step.setPlanStart(DateTimes.parse(String.valueOf(body.get("planStart"))));
+        if (body.get("planEnd") != null) step.setPlanEnd(DateTimes.parse(String.valueOf(body.get("planEnd"))));
         if ("PENDING".equals(step.getStatus())) step.setStatus("DISPATCHED");
         stepMapper.updateById(step);
         return R.ok("排产已调整", step);

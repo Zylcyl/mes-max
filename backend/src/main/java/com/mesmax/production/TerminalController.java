@@ -3,6 +3,7 @@ package com.mesmax.production;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.mesmax.common.BizException;
 import com.mesmax.common.CodeGen;
+import com.mesmax.common.DateTimes;
 import com.mesmax.common.R;
 import com.mesmax.common.UserContext;
 import com.mesmax.entity.ProdAndon;
@@ -255,10 +256,10 @@ public class TerminalController {
         if (v == null) return fallback;
         String s = String.valueOf(v).trim();
         if (s.isEmpty() || "null".equals(s)) return fallback;
-        try {
-            return LocalDateTime.parse(s.replace(' ', 'T'));
-        } catch (java.time.format.DateTimeParseException e) {
+        LocalDateTime parsed = DateTimes.parseOrNull(s);
+        if (parsed == null) {
             throw new BizException("参数 " + key + " 的时间格式不正确：" + s + "（应形如 2026-09-30 08:30:00）");
         }
+        return parsed;
     }
 }
