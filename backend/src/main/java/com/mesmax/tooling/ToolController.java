@@ -138,6 +138,11 @@ public class ToolController extends BaseCrudController<ToolLedger> {
         if (t.getLifeRatio() != null && t.getLifeRatio().doubleValue() >= 100) {
             throw new BizException("该刀具寿命已耗尽（" + t.getLifeRatio() + "%），必须先刃磨或更换，禁止装刀");
         }
+        Long openUsage = usageMapper.selectCount(new QueryWrapper<ToolUsage>()
+                .eq("tool_id", toolId).isNull("unmount_time"));
+        if (t.getMachineId() != null || (openUsage != null && openUsage > 0)) {
+            throw new BizException(BizException.CONFLICT, "该刀具已在机台上使用，请先卸刀后再装刀");
+        }
         String offsetNo = body.get("offsetNo") == null ? t.getOffsetNo() : String.valueOf(body.get("offsetNo"));
         t.setMachineId(machineId);
         t.setMachineCode(m.getMacCode());
@@ -207,6 +212,9 @@ public class ToolController extends BaseCrudController<ToolLedger> {
         Long toolId = Long.valueOf(String.valueOf(body.get("toolId")));
         ToolLedger t = mapper.selectById(toolId);
         if (t == null) throw new BizException("刀具不存在");
+        if (t.getMachineId() != null || "在用".equals(t.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "该刀具仍装在机台上，请先卸刀后再刃磨");
+        }
 
         ToolGrind g = new ToolGrind();
         g.setToolId(t.getId());
@@ -226,6 +234,8 @@ public class ToolController extends BaseCrudController<ToolLedger> {
         t.setUsedLifeMin(BigDecimal.ZERO);
         t.setUsedQty(0);
         t.setLifeRatio(BigDecimal.ZERO);
+        t.setMachineId(null);
+        t.setMachineCode(null);
         t.setStatus("在库");
         mapper.updateById(t);
         return R.ok("刃磨登记完成，寿命已复位", t);
