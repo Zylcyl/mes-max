@@ -20,7 +20,7 @@ import IndEmpty from '@/components/ind/IndEmpty.vue';
 import { api } from '@/api';
 import { barOption, CHART_COLORS } from '@/utils/chart';
 import { STOP_REASON, label as statusLabel, tone as statusTone } from '@/utils/status';
-import { dateTime, fromNow, num, pct, timeOnly } from '@/utils/format';
+import { dateTime, fromNow, localIso, num, pct, timeOnly } from '@/utils/format';
 import { useToast } from '@/stores/toast';
 import { useAuth } from '@/stores/auth';
 
@@ -136,8 +136,8 @@ function openStop() {
   stopForm.value = {
     reasonCode: 'TOOL_CHANGE',
     durationMin: 15,
-    startTime: new Date(Date.now() - 15 * 60000).toISOString().slice(0, 19),
-    endTime: new Date().toISOString().slice(0, 19),
+    startTime: localIso(new Date(Date.now() - 15 * 60000)),
+    endTime: localIso(new Date()),
     remark: '',
   };
   stopOpen.value = true;

@@ -36,4 +36,18 @@ public class ProdDispatch {
     private String status;
     private String ncProgramNo;
     private String remark;
+
+    /* ---- 以下字段不属于 prod_dispatch 表，仅由 /terminal/tasks 从工序任务回填 ---- */
+    @TableField(exist = false)
+    private BigDecimal finishedQty;
+    @TableField(exist = false)
+    private BigDecimal pieceTime;
+    @TableField(exist = false)
+    private String ncProgramVer;
+    @TableField(exist = false)
+    private Integer isKeyProc;
+    @TableField(exist = false)
+    private Integer isInspection;
+    @TableField(exist = false)
+    private String toolRequirement;
 }

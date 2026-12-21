@@ -7,11 +7,13 @@ import com.mesmax.common.R;
 import com.mesmax.common.UserContext;
 import com.mesmax.entity.ProdAndon;
 import com.mesmax.entity.ProdDispatch;
+import com.mesmax.entity.ProdOrderStep;
 import com.mesmax.entity.ProdStopRecord;
 import com.mesmax.entity.ProdTaskReport;
 import com.mesmax.entity.ToolLedger;
 import com.mesmax.mapper.ProdAndonMapper;
 import com.mesmax.mapper.ProdDispatchMapper;
+import com.mesmax.mapper.ProdOrderStepMapper;
 import com.mesmax.mapper.ProdTaskReportMapper;
 import com.mesmax.mapper.ToolLedgerMapper;
 import org.springframework.web.bind.annotation.*;
@@ -23,6 +25,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -41,15 +44,18 @@ public class TerminalController {
     private final ProdTaskReportMapper reportMapper;
     private final ProdAndonMapper andonMapper;
     private final ToolLedgerMapper toolMapper;
+    private final ProdOrderStepMapper stepMapper;
 
     public TerminalController(ProductionService productionService, ProdDispatchMapper dispatchMapper,
                               ProdTaskReportMapper reportMapper,
-                              ProdAndonMapper andonMapper, ToolLedgerMapper toolMapper) {
+                              ProdAndonMapper andonMapper, ToolLedgerMapper toolMapper,
+                              ProdOrderStepMapper stepMapper) {
         this.productionService = productionService;
         this.dispatchMapper = dispatchMapper;
         this.reportMapper = reportMapper;
         this.andonMapper = andonMapper;
         this.toolMapper = toolMapper;
+        this.stepMapper = stepMapper;
     }
 
     /** 当前机台的任务列表（待接单 / 进行中 / 今日已完工）。 */
@@ -58,6 +64,23 @@ public class TerminalController {
                                         @RequestParam(required = false) Long employeeId) {
         List<ProdDispatch> all = dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
                 .eq("machine_id", machineId).orderByAsc("plan_start").last("limit 100"));
+        // 派工单不含完工数量 / 定额 / 检验标记等工序快照，从工序任务回填给终端展示与默认报工数量
+        Set<Long> stepIds = all.stream().map(ProdDispatch::getStepId)
+                .filter(Objects::nonNull).collect(Collectors.toSet());
+        if (!stepIds.isEmpty()) {
+            Map<Long, ProdOrderStep> stepMap = stepMapper.selectBatchIds(stepIds).stream()
+                    .collect(Collectors.toMap(ProdOrderStep::getId, s -> s, (a, b) -> a));
+            for (ProdDispatch d : all) {
+                ProdOrderStep step = stepMap.get(d.getStepId());
+                if (step == null) continue;
+                d.setFinishedQty(step.getFinishedQty());
+                d.setPieceTime(step.getPieceTime());
+                d.setNcProgramVer(step.getNcProgramVer());
+                d.setIsKeyProc(step.getIsKeyProc());
+                d.setIsInspection(step.getIsInspection());
+                d.setToolRequirement(step.getToolRequirement());
+            }
+        }
         List<ProdDispatch> pending = all.stream()
                 .filter(d -> List.of("DISPATCHED", "RECEIVED", "RUNNING").contains(d.getStatus())).toList();
 

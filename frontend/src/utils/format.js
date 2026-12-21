@@ -17,6 +17,12 @@ export function decimal(v, digits = 2) {
   return Number(v).toFixed(digits);
 }
 
+/** 本地时间 → yyyy-MM-ddTHH:mm:ss（后端 LocalDateTime 按本地时间解析，不要用 toISOString 的 UTC 时间） */
+export function localIso(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 /** 时间：2026-09-21 19:46 → 也可以只要 HH:mm */
 export function dateTime(v, withSeconds = false) {
   if (!v) return '—';
