@@ -15,6 +15,10 @@ public final class PermRegistry {
         if (roleCode != null) CACHE.put(roleCode, perms == null ? "" : perms);
     }
 
+    public static void remove(String roleCode) {
+        if (roleCode != null) CACHE.remove(roleCode);
+    }
+
     public static String perms(String roleCode) {
         return roleCode == null ? null : CACHE.get(roleCode);
     }

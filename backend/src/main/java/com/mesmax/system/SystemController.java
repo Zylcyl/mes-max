@@ -5,6 +5,7 @@ import com.mesmax.common.BizException;
 import com.mesmax.common.PermRegistry;
 import com.mesmax.common.Passwords;
 import com.mesmax.common.R;
+import com.mesmax.common.UserContext;
 import com.mesmax.entity.SysDict;
 import com.mesmax.entity.SysLoginLog;
 import com.mesmax.entity.SysOperLog;
@@ -94,6 +95,12 @@ public class SystemController {
             user.setPassword(Passwords.hash(raw));
             userMapper.insert(user);
         } else {
+            // 更新账号：改用户名时同样要保证唯一，否则登录 selectOne 会命中不确定的一条
+            Long dup = userMapper.selectCount(new QueryWrapper<SysUser>()
+                    .eq("username", user.getUsername()).ne("id", user.getId()));
+            if (dup != null && dup > 0) {
+                throw new BizException(BizException.CONFLICT, "账号已存在：" + user.getUsername());
+            }
             // 更新账号：前端不回吐口令，因此这里收到的 password 通常是空的 —— 置 null 表示不改口令；
             // 若显式传了新口令，则哈希后更新
             if (user.getPassword() != null && !user.getPassword().isBlank()) {
@@ -108,6 +115,9 @@ public class SystemController {
 
     @DeleteMapping("/user/delete/{id}")
     public R<Void> deleteUser(@PathVariable Long id) {
+        if (id.equals(UserContext.userId())) {
+            throw new BizException(BizException.CONFLICT, "不能删除当前登录账号");
+        }
         userMapper.deleteById(id);
         return R.ok("删除成功", null);
     }
@@ -130,10 +140,20 @@ public class SystemController {
 
     @PostMapping("/role/save")
     public R<SysRole> saveRole(@RequestBody SysRole role) {
+        if (isBlank(role.getRoleCode())) throw new BizException("角色编码不能为空");
+        SysRole old = role.getId() == null ? null : roleMapper.selectById(role.getId());
         if (role.getId() == null) roleMapper.insert(role);
         else roleMapper.updateById(role);
         // 权限改动立即生效：刷新内存中的角色权限注册表，避免必须重启才生效
         PermRegistry.put(role.getRoleCode(), role.getPerms());
+        // 角色编码被改名时清掉旧编码的缓存，并把引用旧编码的账号一并迁到新编码，
+        // 否则现有账号登录后仍带着旧编码，查不到权限会全部失去该角色的写权限
+        if (old != null && old.getRoleCode() != null && !old.getRoleCode().equals(role.getRoleCode())) {
+            SysUser migrate = new SysUser();
+            migrate.setRoleCode(role.getRoleCode());
+            userMapper.update(migrate, new QueryWrapper<SysUser>().eq("role_code", old.getRoleCode()));
+            PermRegistry.remove(old.getRoleCode());
+        }
         return R.ok("保存成功", role);
     }
 
@@ -195,13 +215,15 @@ public class SystemController {
 
     @GetMapping("/log/login")
     public R<List<SysLoginLog>> loginLogs(@RequestParam(defaultValue = "100") int size) {
+        int limit = Math.max(1, Math.min(size, 500));
         return R.ok(loginLogMapper.selectList(new QueryWrapper<SysLoginLog>()
-                .orderByDesc("login_time").last("limit " + Math.min(size, 500))));
+                .orderByDesc("login_time").last("limit " + limit)));
     }
 
     @GetMapping("/log/oper")
     public R<List<SysOperLog>> operLogs(@RequestParam(defaultValue = "100") int size) {
+        int limit = Math.max(1, Math.min(size, 500));
         return R.ok(operLogMapper.selectList(new QueryWrapper<SysOperLog>()
-                .orderByDesc("oper_time").last("limit " + Math.min(size, 500))));
+                .orderByDesc("oper_time").last("limit " + limit)));
     }
 }
