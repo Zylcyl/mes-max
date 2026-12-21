@@ -26,6 +26,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -144,7 +145,11 @@ public class StatsController {
                     .eq("mac_code", e.getKey()).last("limit 1"));
             m.put("machineName", mac == null ? null : mac.getMacName());
             m.put("cncType", mac == null ? null : mac.getCncType());
-            m.put("target", mac == null || mac.getOeeTarget() == null ? 80 : mac.getOeeTarget().doubleValue());
+            double target = mac == null || mac.getOeeTarget() == null ? 80 : mac.getOeeTarget().doubleValue();
+            m.put("target", target);
+            Object oeeVal = m.get("oee");
+            m.put("gap", oeeVal == null ? null
+                    : Math.round((((Number) oeeVal).doubleValue() - target) * 10) / 10.0);
             m.put("workCenterId", mac == null ? null : mac.getWorkCenterId());
             machineList.add(m);
         }
@@ -246,11 +251,47 @@ public class StatsController {
             daily.add(m);
         });
 
+        /*
+         * 交期口径同样受统计窗口约束：只统计交期落在 [from, to] 内的工单，
+         * 否则 1 天汇总会把 98 天前就已逾期的历史工单也算进来（各报表天数不一致）。
+         */
         List<ProdOrder> orders = orderMapper.selectList(new QueryWrapper<ProdOrder>()
-                .in("status", List.of("IN_PROGRESS", "FINISHED", "RELEASED", "SCHEDULED", "HOLD")));
+                .in("status", List.of("IN_PROGRESS", "FINISHED", "RELEASED", "SCHEDULED", "HOLD"))
+                .ge("plan_end", from.atStartOfDay())
+                .lt("plan_end", to.plusDays(1).atStartOfDay()));
+        LocalDateTime now = LocalDateTime.now();
         long finished = orders.stream().filter(o -> "FINISHED".equals(o.getStatus())).count();
-        long tardy = orders.stream().filter(o -> o.getPlanEnd() != null
-                && o.getPlanEnd().isBefore(LocalDateTime.now()) && !"FINISHED".equals(o.getStatus())).count();
+        long overdueUnfinished = orders.stream().filter(o -> o.getPlanEnd() != null
+                && o.getPlanEnd().isBefore(now) && !"FINISHED".equals(o.getStatus())).count();
+        /*
+         * 交期达成率只在「已交付 + 已逾期」的工单里统计：
+         * 未到交期的在制工单还没有结论，不能直接算作「准时」。
+         * 已完工工单的实际完成时刻取「最后一道工序（seq_no 最大）」的 actual_end，
+         * 不能用所有工序里的最晚值：前道补报较晚会把末道按时完工的工单误判成逾期。
+         */
+        Map<Long, ProdOrderStep> lastStepByOrder = new HashMap<>();
+        List<Long> finishedIds = orders.stream().filter(o -> "FINISHED".equals(o.getStatus()))
+                .map(ProdOrder::getId).toList();
+        if (!finishedIds.isEmpty()) {
+            for (ProdOrderStep s : stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
+                    .in("order_id", finishedIds))) {
+                ProdOrderStep prev = lastStepByOrder.get(s.getOrderId());
+                int seq = s.getSeqNo() == null ? Integer.MIN_VALUE : s.getSeqNo();
+                int prevSeq = prev == null || prev.getSeqNo() == null ? Integer.MIN_VALUE : prev.getSeqNo();
+                if (prev == null || seq > prevSeq) lastStepByOrder.put(s.getOrderId(), s);
+            }
+        }
+        long lateFinished = 0;
+        for (ProdOrder o : orders) {
+            if (!"FINISHED".equals(o.getStatus())) continue;
+            ProdOrderStep lastStep = lastStepByOrder.get(o.getId());
+            LocalDateTime end = lastStep == null ? null : lastStep.getActualEnd();
+            if (end == null) end = o.getUpdateTime();
+            if (o.getPlanEnd() != null && end != null && end.isAfter(o.getPlanEnd())) lateFinished++;
+        }
+        long dueCount = finished + overdueUnfinished;
+        long onTimeCount = Math.max(0, finished - lateFinished);
+        long tardy = lateFinished + overdueUnfinished;
         double planQty = orders.stream().mapToDouble(o -> nz(o.getPlanQty())).sum();
         double finishedQty = orders.stream().mapToDouble(o -> nz(o.getFinishedQty())).sum();
 
@@ -259,7 +300,7 @@ public class StatsController {
         res.put("orderCount", orders.size());
         res.put("finishedOrders", finished);
         res.put("tardyOrders", tardy);
-        res.put("onTimeRate", orders.isEmpty() ? 0 : Math.round((orders.size() - tardy) * 1000.0 / orders.size()) / 10.0);
+        res.put("onTimeRate", dueCount == 0 ? 0 : Math.round(onTimeCount * 1000.0 / dueCount) / 10.0);
         res.put("planQty", Math.round(planQty));
         res.put("finishedQty", Math.round(finishedQty));
         res.put("completionRate", planQty == 0 ? 0 : Math.round(finishedQty / planQty * 1000) / 10.0);
@@ -316,10 +357,11 @@ public class StatsController {
     /** 报表首页所需的全部聚合数据（一次请求拿全，避免看板打开时并发 6 个请求）。 */
     @GetMapping("/summary")
     public R<Map<String, Object>> summary(@RequestParam(defaultValue = "7") int days) {
+        int span = clampDays(days);
         Map<String, Object> res = new LinkedHashMap<>();
-        res.put("oee", oee(days).getData());
-        res.put("output", output(14).getData());
-        res.put("labor", labor(7).getData());
+        res.put("oee", oee(span).getData());
+        res.put("output", output(span).getData());
+        res.put("labor", labor(span).getData());
         res.put("workshops", workshopMapper.selectList(new QueryWrapper<MdWorkshop>().orderByAsc("id")));
         res.put("machineCount", machineMapper.selectList(null).size());
         return R.ok(res);

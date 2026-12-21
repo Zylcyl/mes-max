@@ -32,7 +32,7 @@ const loading = ref(true);
 async function load() {
   loading.value = true;
   try {
-    const [o, out, lab] = await Promise.all([api.stats.oee(days.value), api.stats.output(14), api.stats.labor(7)]);
+    const [o, out, lab] = await Promise.all([api.stats.oee(days.value), api.stats.output(days.value), api.stats.labor(days.value)]);
     oee.value = o;
     output.value = out;
     labor.value = lab;
@@ -91,7 +91,7 @@ const machineColumns = [
   { key: 'quality', title: '合格率', width: '86px', align: 'right', kind: 'mono', format: (r) => pct(r.quality) },
   { key: 'oee', title: 'OEE', width: '76px', align: 'right', kind: 'mono', format: (r) => pct(r.oee) },
   { key: 'target', title: '目标', width: '66px', align: 'right', kind: 'mono', format: (r) => pct(r.target, 0) },
-  { key: 'gap', title: '差距', width: '76px', align: 'right', kind: 'mono', format: (r) => `${r.oee - r.target > 0 ? '+' : ''}${(r.oee - r.target).toFixed(1)}%` },
+  { key: 'gap', title: '差距', width: '76px', align: 'right', kind: 'mono', format: (r) => (r.gap == null ? '—' : `${r.gap > 0 ? '+' : ''}${Number(r.gap).toFixed(1)}%`) },
   { key: 'bar', title: '', minWidth: '110px', kind: 'progress', value: (r) => r.oee },
 ];
 
@@ -182,12 +182,12 @@ onMounted(load);
           <template #cell="{ row, col }">
             <template v-if="col.key === 'bar'">
               <div class="center gap-2">
-                <IndBar :value="row.oee" :tone="row.oee >= row.target ? 'run' : row.oee >= 60 ? 'idle' : 'stop'" height="7" />
+                <IndBar :value="row.oee" :tone="row.oee == null ? 'idle' : row.oee >= row.target ? 'run' : row.oee >= 60 ? 'idle' : 'stop'" height="7" />
                 <span class="mono" style="font-size: 11px; width: 42px; text-align: right">{{ pct(row.oee) }}</span>
               </div>
             </template>
             <template v-else-if="col.key === 'gap'">
-              <span class="mono" :class="row.oee - row.target >= 0 ? 'c-run' : 'c-stop'">{{ col.format(row) }}</span>
+              <span class="mono" :class="row.gap == null ? '' : row.gap >= 0 ? 'c-run' : 'c-stop'">{{ col.format(row) }}</span>
             </template>
             <template v-else>
               <span :class="{ mono: col.kind === 'mono' }">{{ col.format ? col.format(row) : (row[col.key] ?? '—') }}</span>
