@@ -167,31 +167,46 @@ public final class CodeGen {
         return next;
     }
 
-    /** 业务表当天已有最大序号；未知前缀或没有记录返回 0。 */
+    /**
+     * 业务表当天已有最大数字序号；未知前缀或没有记录返回 0。
+     *
+     * <p>不能只按长度取一条再解析：用户可能手工录入 {@code WO20261221-CUSTOM} 这类自定义单号，
+     * 它比纯数字单号更长，排在最前面时会导致解析失败而漏掉 {@code WO202612210001}。
+     * 这里遍历当天所有匹配单号，只采信纯数字后缀取最大值。
+     */
     private static long maxExisting(Connection conn, String prefix, String day) throws SQLException {
         String[] src = SOURCES.get(prefix);
         if (src == null) return 0;
         String table = src[0];
         String column = src[1];
         String head = prefix + day;
-        String sql = "SELECT " + column + " FROM " + table + " WHERE " + column + " LIKE ?"
-                + " ORDER BY LENGTH(" + column + ") DESC, " + column + " DESC LIMIT 1";
+        String sql = "SELECT " + column + " FROM " + table + " WHERE " + column + " LIKE ?";
+        long max = 0;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, head + "%");
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) return 0;
-                String code = rs.getString(1);
-                if (code == null || !code.startsWith(head)) return 0;
-                String suffix = code.substring(head.length());
-                if (suffix.isEmpty()) return 0;
-                for (int i = 0; i < suffix.length(); i++) {
-                    if (!Character.isDigit(suffix.charAt(i))) return 0;
+                while (rs.next()) {
+                    String code = rs.getString(1);
+                    if (code == null || !code.startsWith(head)) continue;
+                    String suffix = code.substring(head.length());
+                    if (suffix.isEmpty()) continue;
+                    boolean digits = true;
+                    for (int i = 0; i < suffix.length(); i++) {
+                        if (!Character.isDigit(suffix.charAt(i))) {
+                            digits = false;
+                            break;
+                        }
+                    }
+                    if (!digits) continue;
+                    try {
+                        max = Math.max(max, Long.parseLong(suffix));
+                    } catch (NumberFormatException ignored) {
+                        // 超长数字串按无效单号忽略
+                    }
                 }
-                return Long.parseLong(suffix);
             }
-        } catch (NumberFormatException e) {
-            return 0;
         }
+        return max;
     }
 
     private static long selectValue(Connection conn, String key, boolean forUpdate) throws SQLException {
