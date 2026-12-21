@@ -1,5 +1,6 @@
 package com.mesmax.boot;
 
+import com.mesmax.common.CodeGen;
 import com.mesmax.common.PermRegistry;
 import com.mesmax.common.Passwords;
 import com.mesmax.entity.SysRole;
@@ -96,6 +97,7 @@ public class SqlBootstrap implements ApplicationRunner {
 
         long t0 = System.currentTimeMillis();
         logDatabaseTarget();
+        CodeGen.configure(dataSource);
         int n1 = executeScript(schema);
         log.info("建表脚本执行完成：{} 条语句（{} ms）", n1, System.currentTimeMillis() - t0);
 
@@ -107,6 +109,9 @@ public class SqlBootstrap implements ApplicationRunner {
         } else {
             log.info("检测到已有数据（用户 {} 条），跳过主数据初始化", userCount);
         }
+
+        // 升级老库时 sys_sequence 可能是刚建的：取号前先对齐业务表已有最大单号
+        CodeGen.reconcile();
 
         warnIfPlaintextPasswords();
 

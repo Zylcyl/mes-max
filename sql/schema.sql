@@ -747,6 +747,12 @@ CREATE TABLE IF NOT EXISTS trace_material_batch (
   remark     VARCHAR(300)
 );
 
+CREATE TABLE IF NOT EXISTS sys_sequence (
+  seq_key    VARCHAR(64) PRIMARY KEY,
+  seq_value  BIGINT NOT NULL DEFAULT 0,
+  update_time DATETIME
+);
+
 -- =========================== 索引 ===========================
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_ts       ON prod_machine_telemetry (machine_id, ts);
