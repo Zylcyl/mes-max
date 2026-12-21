@@ -169,6 +169,21 @@ public class QualityController extends BaseCrudController<QcInspection> {
                 .eq("id", probe.getId()).last("FOR UPDATE"));
     }
 
+    /**
+     * 检验项新增/修改/删除后，已判定（PASS/FAIL）的检验单必须退回 PENDING：
+     * 结论只能由当前检验项重新汇总，不能让旧 PASS 继续参与同工序的终检放行判断。
+     */
+    private void revertJudgedInspection(QcInspection ins) {
+        if (ins == null) return;
+        if (ins.getResult() == null || "PENDING".equals(ins.getResult())) return;
+        mapper.update(null, new UpdateWrapper<QcInspection>()
+                .eq("id", ins.getId())
+                .set("result", "PENDING")
+                .set("qualified_qty", 0)
+                .set("defect_qty", 0)
+                .set("conclusion", "检验项已变更，需重新判定"));
+    }
+
     @Override
     protected String saveMessage() {
         return "检验单已保存";
@@ -234,6 +249,7 @@ public class QualityController extends BaseCrudController<QcInspection> {
                         .set("result", "PENDING"));
             }
         }
+        revertJudgedInspection(ins);
         return R.ok("已保存", item);
     }
 
@@ -242,11 +258,16 @@ public class QualityController extends BaseCrudController<QcInspection> {
     public R<Void> deleteItem(@PathVariable Long id) {
         QcInspectionItem item = itemMapper.selectById(id);
         if (item == null) return R.ok("删除成功", null);
+        QcInspection ins = null;
         if (item.getInspectionId() != null) {
             QcInspection probe = mapper.selectById(item.getInspectionId());
-            if (probe != null) requireUnlocked(lockInspection(probe));
+            if (probe != null) {
+                ins = lockInspection(probe);
+                if (ins != null) requireUnlocked(ins);
+            }
         }
         itemMapper.deleteById(id);
+        revertJudgedInspection(ins);
         return R.ok("删除成功", null);
     }
 
@@ -348,8 +369,11 @@ public class QualityController extends BaseCrudController<QcInspection> {
         if (pending > 0) throw new BizException("还有 " + pending + " 项检验项结果无效（既非 PASS 也非 FAIL），无法判定");
         long fail = items.stream().filter(i -> "FAIL".equals(i.getResult())).count();
         ins.setResult(fail == 0 ? "PASS" : "FAIL");
-        ins.setDefectQty((int) fail);
-        ins.setQualifiedQty(Math.max(0, (ins.getSampleQty() == null ? items.size() : ins.getSampleQty()) - (int) fail));
+        // 不良数量按抽样件数口径统计：多个检验项超差仍只代表当前样品不合格，不能超过 sampleQty
+        int sampleQty = Math.max(1, ins.getSampleQty() == null ? items.size() : ins.getSampleQty());
+        int defectQty = fail == 0 ? 0 : (int) Math.min(sampleQty, fail);
+        ins.setDefectQty(defectQty);
+        ins.setQualifiedQty(sampleQty - defectQty);
         ins.setConclusion(fail == 0
                 ? "全部检验项合格，判定合格，允许继续加工"
                 : "存在 " + fail + " 项超差，判定不合格，须停线处理并开具不合格品处置单");
@@ -363,23 +387,27 @@ public class QualityController extends BaseCrudController<QcInspection> {
          *   · 数量已报满的检验工序 → 置 FINISHED 并联动订单完工；
          *   · 尚未报满的（提前完工）→ 工序回到 RUNNING 并重开派工单，允许继续补报。
          */
-        if ("PASS".equals(ins.getResult()) && ins.getStepId() != null
-                && "FINAL".equals(ins.getInspType())) {
-            Long otherFinalNotPass = mapper.selectCount(new QueryWrapper<QcInspection>()
-                    .eq("step_id", ins.getStepId()).eq("insp_type", "FINAL")
-                    .ne("id", ins.getId())
-                    .and(w -> w.isNull("result").or().ne("result", "PASS")));
-            if (otherFinalNotPass != null && otherFinalNotPass > 0) {
-                return R.ok("判定完成：PASS（该工序仍有未通过的终检单，暂不放行）", ins);
-            }
-            ProdOrderStep step = stepMapper.selectById(ins.getStepId());
-            if (step != null && "INSPECTING".equals(step.getStatus())) {
-                double plan = step.getPlanQty() == null ? 0 : step.getPlanQty().doubleValue();
-                double fin = step.getFinishedQty() == null ? 0 : step.getFinishedQty().doubleValue();
-                if (fin >= plan) {
-                    productionService.finishStepAfterInspection(step.getId());
-                } else {
-                    productionService.reopenStepAfterInspection(step.getId());
+        if ("FINAL".equals(ins.getInspType()) && ins.getStepId() != null) {
+            if ("FAIL".equals(ins.getResult())) {
+                productionService.syncFinalInspectionTrace(ins, "FAIL");
+            } else if ("PASS".equals(ins.getResult())) {
+                Long otherFinalNotPass = mapper.selectCount(new QueryWrapper<QcInspection>()
+                        .eq("step_id", ins.getStepId()).eq("insp_type", "FINAL")
+                        .ne("id", ins.getId())
+                        .and(w -> w.isNull("result").or().ne("result", "PASS")));
+                if (otherFinalNotPass != null && otherFinalNotPass > 0) {
+                    return R.ok("判定完成：PASS（该工序仍有未通过的终检单，暂不放行）", ins);
+                }
+                productionService.syncFinalInspectionTrace(ins, "PASS");
+                ProdOrderStep step = stepMapper.selectById(ins.getStepId());
+                if (step != null && "INSPECTING".equals(step.getStatus())) {
+                    double plan = step.getPlanQty() == null ? 0 : step.getPlanQty().doubleValue();
+                    double fin = step.getFinishedQty() == null ? 0 : step.getFinishedQty().doubleValue();
+                    if (fin + 1e-9 >= plan) {
+                        productionService.finishStepAfterInspection(step.getId());
+                    } else {
+                        productionService.reopenStepAfterInspection(step.getId());
+                    }
                 }
             }
         }

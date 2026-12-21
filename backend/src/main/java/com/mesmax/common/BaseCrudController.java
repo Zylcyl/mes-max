@@ -1,5 +1,6 @@
 package com.mesmax.common;
 
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
@@ -54,6 +55,7 @@ public abstract class BaseCrudController<T> {
         long size = Math.min(MAX_PAGE_SIZE, Math.max(1, parseLong(params.get("size"), DEFAULT_PAGE_SIZE)));
         QueryWrapper<T> qw = buildWrapper(params);
         IPage<T> p = mapper().selectPage(new Page<>(page, size), qw);
+        afterPage(p.getRecords());
         return R.ok(PageResult.of(p.getTotal(), p.getCurrent(), p.getSize(), p.getRecords()));
     }
 
@@ -130,6 +132,10 @@ public abstract class BaseCrudController<T> {
     //  子类扩展点
     // ------------------------------------------------------------------
 
+    /** 分页查询结果补充展示字段（子类可覆写，例如工单列表补工序进度）。 */
+    protected void afterPage(List<T> records) {
+    }
+
     /** 新增前填充业务字段（单号、默认值、外键带出等）。 */
     protected void beforeCreate(T entity) {
     }
@@ -174,7 +180,7 @@ public abstract class BaseCrudController<T> {
     /** 除主键外所有字段都为 null，视为空请求体。 */
     private static boolean isAllNull(Object entity) {
         for (Field f : entity.getClass().getDeclaredFields()) {
-            if (Modifier.isStatic(f.getModifiers()) || "id".equals(f.getName())) continue;
+            if (Modifier.isStatic(f.getModifiers()) || "id".equals(f.getName()) || isTransientField(f)) continue;
             try {
                 f.setAccessible(true);
                 if (f.get(entity) != null) return false;
@@ -237,7 +243,7 @@ public abstract class BaseCrudController<T> {
         return FIELD_CACHE.computeIfAbsent(clazz, c -> {
             List<String> list = new ArrayList<>();
             for (Field f : c.getDeclaredFields()) {
-                if (!Modifier.isStatic(f.getModifiers())) list.add(f.getName());
+                if (!Modifier.isStatic(f.getModifiers()) && !isTransientField(f)) list.add(f.getName());
             }
             return list;
         });
@@ -247,9 +253,17 @@ public abstract class BaseCrudController<T> {
         return STRING_FIELD_CACHE.computeIfAbsent(clazz, c -> {
             List<String> list = new ArrayList<>();
             for (Field f : c.getDeclaredFields()) {
-                if (!Modifier.isStatic(f.getModifiers()) && f.getType() == String.class) list.add(f.getName());
+                if (!Modifier.isStatic(f.getModifiers()) && !isTransientField(f) && f.getType() == String.class) {
+                    list.add(f.getName());
+                }
             }
             return list;
         });
+    }
+
+    /** @TableField(exist = false) 的派生/摘要字段不参与查询条件、模糊搜索与空对象判断。 */
+    private static boolean isTransientField(Field f) {
+        TableField tf = f.getAnnotation(TableField.class);
+        return tf != null && !tf.exist();
     }
 }

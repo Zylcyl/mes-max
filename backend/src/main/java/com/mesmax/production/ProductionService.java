@@ -186,29 +186,46 @@ public class ProductionService {
      * <p>算法本质是 list scheduling（启发式），对机加工这种单件小批、机台可用性差异大的场景，
      * 比尝试求最优解的代价低得多，且结果稳定可解释 —— 这是车间计划员真正需要的。
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Map<String, Object> autoSchedule(LocalDateTime from, List<Long> orderIds) {
         LocalDateTime start = from == null ? LocalDateTime.now().plusMinutes(30) : from;
+
+        /*
+         * 并发自动排产必须串行化：先按主键升序锁工单，再按主键升序锁全部机台。
+         * 与生产执行的全局锁序（工单 → 派工单/工序 → 机台）兼容；后到的请求在拿到机台锁后
+         * 重新读取负荷，不会与先到请求安排出相同的机台和时段。
+         */
+        if (orderIds != null && !orderIds.isEmpty()) {
+            List<Long> lockIds = orderIds.stream().filter(Objects::nonNull).distinct().sorted().toList();
+            if (!lockIds.isEmpty()) {
+                orderMapper.selectList(new QueryWrapper<ProdOrder>()
+                        .in("id", lockIds).orderByAsc("id").last("FOR UPDATE"));
+            }
+        } else {
+            orderMapper.selectList(new QueryWrapper<ProdOrder>().orderByAsc("id").last("FOR UPDATE"));
+        }
+        List<MdMachine> allMachinesLocked = machineMapper.selectList(new QueryWrapper<MdMachine>()
+                .orderByAsc("id").last("FOR UPDATE"));
 
         QueryWrapper<ProdOrderStep> qw = new QueryWrapper<ProdOrderStep>()
                 .in("status", List.of("PENDING", "DISPATCHED"))
                 .orderByAsc("plan_start");
         if (orderIds != null && !orderIds.isEmpty()) qw.in("order_id", orderIds);
-        List<ProdOrderStep> tasks = stepMapper.selectList(qw);
+        List<ProdOrderStep> queried = stepMapper.selectList(qw);
 
         Map<Long, ProdOrder> orderMap = new HashMap<>();
         for (ProdOrder o : orderMapper.selectList(null)) orderMap.put(o.getId(), o);
-
-        tasks.sort(Comparator
-                .comparingInt((ProdOrderStep s) -> {
-                    ProdOrder o = orderMap.get(s.getOrderId());
-                    return o == null || o.getPriorityScore() == null ? 0 : -o.getPriorityScore();
+        // 挂起 / 取消 / 已完工工单不参与自动排产（即使显式传入了 orderIds）
+        List<ProdOrderStep> tasks = queried.stream()
+                .filter(t -> {
+                    ProdOrder o = orderMap.get(t.getOrderId());
+                    return o != null && !"HOLD".equals(o.getStatus())
+                            && !"CANCELED".equals(o.getStatus()) && !"FINISHED".equals(o.getStatus());
                 })
-                .thenComparing(ProdOrderStep::getPlanStart, Comparator.nullsLast(Comparator.naturalOrder()))
-                .thenComparing(ProdOrderStep::getSeqNo, Comparator.nullsLast(Comparator.naturalOrder())));
+                .toList();
 
         // 不可用机台（离线 / 保养 / 报警）不参与排产；work_center_id 为空的机台无法归组，直接排除
-        List<MdMachine> machines = machineMapper.selectList(null).stream()
+        List<MdMachine> machines = allMachinesLocked.stream()
                 .filter(m -> m.getWorkCenterId() != null)
                 .filter(m -> !"OFFLINE".equals(m.getStatus()) && !"MAINT".equals(m.getStatus())
                         && !"ALARM".equals(m.getStatus()))
@@ -217,38 +234,170 @@ public class ProductionService {
                 .collect(Collectors.groupingBy(MdMachine::getWorkCenterId));
         Map<Long, LocalDateTime> cursor = new HashMap<>();
         machines.forEach(m -> cursor.put(m.getId(), start));
-        // 同一工单的工序必须按顺序加工：记录每张工单上一道已排工序的结束时间
-        Map<Long, LocalDateTime> orderReady = new HashMap<>();
+
+        /*
+         * 同一工单的工序必须按顺序排：先按工单分组，组内按工序号排；
+         * 前道找不到可用机台、或前道正在加工/检验中时，后道都不能跳过它单独安排。
+         * 工单之间仍按加权优先级、最早计划开始时间排序。
+         */
+        Map<Long, List<ProdOrderStep>> byOrder = tasks.stream()
+                .collect(Collectors.groupingBy(ProdOrderStep::getOrderId));
+        byOrder.values().forEach(list -> list.sort(Comparator
+                .comparing((ProdOrderStep t) -> t.getSeqNo() == null ? Integer.MAX_VALUE : t.getSeqNo())
+                .thenComparing(ProdOrderStep::getPlanStart, Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(ProdOrderStep::getId, Comparator.nullsLast(Comparator.naturalOrder()))));
+        Set<Long> candidateOrderIds = byOrder.keySet();
+        Map<Long, List<ProdOrderStep>> allStepsByOrder = candidateOrderIds.isEmpty() ? Map.of()
+                : stepMapper.selectList(new QueryWrapper<ProdOrderStep>().in("order_id", candidateOrderIds))
+                        .stream().collect(Collectors.groupingBy(ProdOrderStep::getOrderId));
+
+        Set<Long> candidateIds = tasks.stream().map(ProdOrderStep::getId).collect(Collectors.toSet());
+        /*
+         * 先判定哪些候选工序本次会被阻断/无法安排：这些工序不会重排，原机台与时段仍然保留，
+         * 因此必须继续计入机台负荷，否则同批其它工单会与它已有的排产时段重叠。
+         */
+        Set<Long> skippedCandidateIds = new HashSet<>();
+        for (Long orderId : byOrder.keySet()) {
+            List<ProdOrderStep> orderCandidateSteps = byOrder.get(orderId);
+            Set<Long> orderCandIds = orderCandidateSteps.stream()
+                    .map(ProdOrderStep::getId).collect(Collectors.toSet());
+            List<ProdOrderStep> routeSteps = new ArrayList<>(
+                    allStepsByOrder.getOrDefault(orderId, orderCandidateSteps));
+            routeSteps.sort(Comparator
+                    .comparing((ProdOrderStep t) -> t.getSeqNo() == null ? Integer.MAX_VALUE : t.getSeqNo())
+                    .thenComparing(ProdOrderStep::getId, Comparator.nullsLast(Comparator.naturalOrder())));
+            boolean blocked = false;
+            for (ProdOrderStep s : routeSteps) {
+                if (!orderCandIds.contains(s.getId())) {
+                    if ("RUNNING".equals(s.getStatus()) || "INSPECTING".equals(s.getStatus())) {
+                        blocked = true;
+                    }
+                    continue;
+                }
+                if (blocked) {
+                    skippedCandidateIds.add(s.getId());
+                    continue;
+                }
+                if (byWc.getOrDefault(s.getWcId(), List.of()).isEmpty()) {
+                    skippedCandidateIds.add(s.getId());
+                    blocked = true;
+                }
+            }
+        }
+        Set<Long> rescheduleCandidateIds = candidateIds.stream()
+                .filter(id -> !skippedCandidateIds.contains(id)).collect(Collectors.toSet());
+
+        /*
+         * 读取机台已有负荷作为初始游标：包括其它工单已排产/在制的工序，以及未关闭派工单。
+         * 仅排除本次真正会重排的候选工序，避免重跑时把自身越推越晚；被阻断保留原排程的工序要计入。
+         */
+        List<ProdOrderStep> existingSteps = stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
+                .isNotNull("machine_id")
+                .in("status", List.of("PENDING", "DISPATCHED", "RUNNING", "INSPECTING")));
+        for (ProdOrderStep e : existingSteps) {
+            if (rescheduleCandidateIds.contains(e.getId())) continue;
+            ProdOrder eo = orderMap.get(e.getOrderId());
+            if (eo == null || "HOLD".equals(eo.getStatus()) || "CANCELED".equals(eo.getStatus())
+                    || "FINISHED".equals(eo.getStatus())) continue;
+            LocalDateTime freeAt = cursor.get(e.getMachineId());
+            if (freeAt == null) continue;
+            LocalDateTime end = e.getPlanEnd() != null ? e.getPlanEnd() : e.getPlanStart();
+            if (end != null && end.plusMinutes(20).isAfter(freeAt)) {
+                cursor.put(e.getMachineId(), end.plusMinutes(20));
+            }
+        }
+        List<ProdDispatch> openLoads = dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
+                .isNotNull("machine_id")
+                .in("status", List.of("DISPATCHED", "RECEIVED", "RUNNING")));
+        for (ProdDispatch d : openLoads) {
+            if (d.getStepId() != null && rescheduleCandidateIds.contains(d.getStepId())) continue;
+            LocalDateTime freeAt = cursor.get(d.getMachineId());
+            if (freeAt == null) continue;
+            LocalDateTime end = d.getPlanEnd() != null ? d.getPlanEnd() : d.getPlanStart();
+            if (end != null && end.plusMinutes(20).isAfter(freeAt)) {
+                cursor.put(d.getMachineId(), end.plusMinutes(20));
+            }
+        }
+
+        List<Long> orderedOrderIds = new ArrayList<>(byOrder.keySet());
+        orderedOrderIds.sort(Comparator
+                .comparingInt((Long oid) -> {
+                    ProdOrder o = orderMap.get(oid);
+                    return o == null || o.getPriorityScore() == null ? 0 : -o.getPriorityScore();
+                })
+                .thenComparing(oid -> byOrder.get(oid).stream()
+                        .map(ProdOrderStep::getPlanStart).filter(Objects::nonNull)
+                        .min(Comparator.naturalOrder()).orElse(start))
+                .thenComparing(oid -> oid == null ? Long.MAX_VALUE : oid));
 
         int scheduled = 0;
         int unassigned = 0;
-        for (ProdOrderStep t : tasks) {
-            List<MdMachine> candidates = byWc.getOrDefault(t.getWcId(), List.of());
-            LocalDateTime ready = orderReady.getOrDefault(t.getOrderId(), start);
-            MdMachine target = candidates.stream()
-                    .min(Comparator.comparing(m -> {
-                        LocalDateTime free = cursor.get(m.getId());
-                        return free.isBefore(ready) ? ready : free;
-                    }))
-                    .orElse(null);
-            if (target == null) {
-                unassigned++;
-                continue;
+        for (Long orderId : orderedOrderIds) {
+            List<ProdOrderStep> orderCandidateSteps = byOrder.get(orderId);
+            Set<Long> orderCandidateIds = orderCandidateSteps.stream()
+                    .map(ProdOrderStep::getId).collect(Collectors.toSet());
+            List<ProdOrderStep> routeSteps = new ArrayList<>(allStepsByOrder.getOrDefault(orderId, orderCandidateSteps));
+            routeSteps.sort(Comparator
+                    .comparing((ProdOrderStep t) -> t.getSeqNo() == null ? Integer.MAX_VALUE : t.getSeqNo())
+                    .thenComparing(ProdOrderStep::getId, Comparator.nullsLast(Comparator.naturalOrder())));
+            LocalDateTime ready = start;
+            boolean blocked = false;
+            for (ProdOrderStep s : routeSteps) {
+                if (!orderCandidateIds.contains(s.getId())) {
+                    // 前道正在加工 / 检验中时阻断后续排产；已完工前道不阻断
+                    if ("RUNNING".equals(s.getStatus()) || "INSPECTING".equals(s.getStatus())) {
+                        blocked = true;
+                    }
+                    continue;
+                }
+                if (blocked || skippedCandidateIds.contains(s.getId())) {
+                    unassigned++;
+                    continue;
+                }
+                List<MdMachine> candidates = byWc.getOrDefault(s.getWcId(), List.of());
+                final LocalDateTime readyAt = ready;
+                MdMachine target = candidates.stream()
+                        .min(Comparator.comparing(m -> {
+                            LocalDateTime free = cursor.get(m.getId());
+                            return free.isBefore(readyAt) ? readyAt : free;
+                        }))
+                        .orElse(null);
+                if (target == null) {
+                    unassigned++;
+                    blocked = true;
+                    continue;
+                }
+                double workMin = nz(s.getSetupTime()) + nz(s.getPieceTime()) * nz(s.getPlanQty());
+                LocalDateTime machineFree = cursor.get(target.getId());
+                LocalDateTime begin = machineFree.isBefore(ready) ? ready : machineFree;
+                s.setMachineId(target.getId());
+                s.setMachineCode(target.getMacCode());
+                s.setPlanStart(begin);
+                s.setPlanEnd(begin.plusMinutes(Math.max(45, Math.round(workMin))));
+                if ("PENDING".equals(s.getStatus())) s.setStatus("DISPATCHED");
+                stepMapper.updateById(s);
+                // 已有未关闭派工单的工序被重排后，派工单必须同步机台与计划时间
+                syncOpenDispatches(s);
+                cursor.put(target.getId(), s.getPlanEnd().plusMinutes(20));
+                ready = s.getPlanEnd();
+                scheduled++;
             }
-            double workMin = nz(t.getSetupTime()) + nz(t.getPieceTime()) * nz(t.getPlanQty());
-            LocalDateTime machineFree = cursor.get(target.getId());
-            LocalDateTime begin = machineFree.isBefore(ready) ? ready : machineFree;
-            t.setMachineId(target.getId());
-            t.setMachineCode(target.getMacCode());
-            t.setPlanStart(begin);
-            t.setPlanEnd(begin.plusMinutes(Math.max(45, Math.round(workMin))));
-            if ("PENDING".equals(t.getStatus())) t.setStatus("DISPATCHED");
-            stepMapper.updateById(t);
-            cursor.put(target.getId(), t.getPlanEnd().plusMinutes(20));
-            orderReady.put(t.getOrderId(), t.getPlanEnd());
-            scheduled++;
         }
         return Map.of("scheduled", scheduled, "unassigned", unassigned, "from", start.toString());
+    }
+
+    /** 把工序当前机台/计划时间同步到该工序未关闭（DISPATCHED / RECEIVED）的派工单。 */
+    private void syncOpenDispatches(ProdOrderStep step) {
+        if (step == null || step.getId() == null) return;
+        List<ProdDispatch> open = dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
+                .eq("step_id", step.getId()).in("status", List.of("DISPATCHED", "RECEIVED")));
+        for (ProdDispatch d : open) {
+            d.setMachineId(step.getMachineId());
+            d.setMachineCode(step.getMachineCode());
+            d.setPlanStart(step.getPlanStart());
+            d.setPlanEnd(step.getPlanEnd());
+            dispatchMapper.updateById(d);
+        }
     }
 
     /** 机台负荷：返回 [机台 × 日] 的计划工时与已完工工时，用于负荷热力图。 */
@@ -338,9 +487,10 @@ public class ProductionService {
         if (step == null) throw new BizException("工序任务不存在");
         // DISPATCHED 可能来自排产（自动排产 / 手动指派，只分配了机台与时间、还没有派工单），
         // 是否已派工以下面的「未关闭派工单」检查为准，而不是只看工序状态
-        if (!"PENDING".equals(step.getStatus()) && !"DISPATCHED".equals(step.getStatus())) {
+        if (!"PENDING".equals(step.getStatus()) && !"DISPATCHED".equals(step.getStatus())
+                && !"RUNNING".equals(step.getStatus())) {
             throw new BizException(BizException.CONFLICT, "工序「" + step.getProcName() + "」当前状态为「"
-                    + step.getStatus() + "」，只有待派工或已排产的工序才能派工");
+                    + step.getStatus() + "」，只有待派工、已排产或分批补派的工序才能派工");
         }
         Long open = dispatchMapper.selectCount(new QueryWrapper<ProdDispatch>()
                 .eq("step_id", stepId).in("status", List.of("DISPATCHED", "RECEIVED", "RUNNING")));
@@ -353,14 +503,36 @@ public class ProductionService {
                     + order.getStatus() + "」状态，不能派工");
         }
 
+        MdMachine targetMachine = null;
         if (machineId != null) {
-            MdMachine m = machineMapper.selectById(machineId);
-            if (m == null) throw new BizException("机床不存在");
-            step.setMachineId(m.getId());
-            step.setMachineCode(m.getMacCode());
+            targetMachine = machineMapper.selectById(machineId);
+            if (targetMachine == null) throw new BizException("机床不存在");
+        } else if (step.getMachineId() != null) {
+            targetMachine = machineMapper.selectById(step.getMachineId());
+        }
+        if (targetMachine != null) {
+            assertMachineDispatchable(targetMachine);
+            step.setMachineId(targetMachine.getId());
+            step.setMachineCode(targetMachine.getMacCode());
         }
         MdEmployee emp = employeeId == null ? null : employeeMapper.selectById(employeeId);
         MdShift shift = shiftId == null ? null : shiftMapper.selectById(shiftId);
+
+        double stepPlan = nz(step.getPlanQty());
+        double stepFinished = nz(step.getFinishedQty());
+        double remaining = stepPlan > 0 ? Math.max(0, stepPlan - stepFinished) : 0;
+        if (remaining <= 1e-9 && stepPlan > 0) {
+            throw new BizException(BizException.CONFLICT, "工序「" + step.getProcName() + "」已完成计划数量，无需再派工");
+        }
+        BigDecimal effectivePlanQty;
+        if (planQty == null) {
+            effectivePlanQty = remaining > 1e-9 ? bd(remaining) : step.getPlanQty();
+        } else {
+            if (planQty.signum() <= 0) throw new BizException("派工数量必须大于 0");
+            // 分批补派不能超过工序剩余数量，边界以剩余计划量为准
+            effectivePlanQty = remaining > 1e-9 && planQty.doubleValue() > remaining + 1e-9
+                    ? bd(remaining) : planQty;
+        }
 
         ProdDispatch d = new ProdDispatch();
         d.setDispatchNo(CodeGen.next("DP"));
@@ -376,7 +548,7 @@ public class ProductionService {
         d.setTeamName(emp == null ? null : emp.getTeamName());
         d.setShiftId(shift == null ? null : shift.getId());
         d.setShiftName(shift == null ? null : shift.getShiftName());
-        d.setPlanQty(planQty == null ? step.getPlanQty() : planQty);
+        d.setPlanQty(effectivePlanQty);
         d.setPlanStart(step.getPlanStart());
         d.setPlanEnd(step.getPlanEnd());
         d.setDispatchTime(LocalDateTime.now());
@@ -384,13 +556,80 @@ public class ProductionService {
         d.setNcProgramNo(step.getNcProgramNo());
         dispatchMapper.insert(d);
 
-        step.setStatus("DISPATCHED");
+        if ("PENDING".equals(step.getStatus())) step.setStatus("DISPATCHED");
         stepMapper.updateById(step);
         if (!"IN_PROGRESS".equals(order.getStatus()) && !"FINISHED".equals(order.getStatus())) {
             order.setStatus("IN_PROGRESS");
             orderMapper.updateById(order);
         }
         return d;
+    }
+
+    /**
+     * 手动指派 / 调整排产：同步更新工序机台、计划时间与未关闭派工单。
+     * 在制（RUNNING / INSPECTING）或已完结工序不允许重新指派，避免工序、派工单与终端机台不一致。
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public ProdOrderStep assignStep(Long stepId, Long machineId, LocalDateTime planStart, LocalDateTime planEnd) {
+        ProdOrderStep probe = stepMapper.selectById(stepId);
+        if (probe == null) throw new BizException("工序任务不存在");
+        ProdOrder order = lockOrder(probe.getOrderId());
+        ProdOrderStep step = stepMapper.selectOne(new QueryWrapper<ProdOrderStep>()
+                .eq("id", stepId).last("FOR UPDATE"));
+        if (step == null) throw new BizException("工序任务不存在");
+        if ("RUNNING".equals(step.getStatus()) || "INSPECTING".equals(step.getStatus())) {
+            throw new BizException(BizException.CONFLICT,
+                    "工序「" + step.getProcName() + "」正在加工或检验中，不能重新指派机台");
+        }
+        if ("FINISHED".equals(step.getStatus()) || "CANCELED".equals(step.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "工序「" + step.getProcName()
+                    + "」已是「" + step.getStatus() + "」状态，不能调整排产");
+        }
+        if ("HOLD".equals(order.getStatus()) || "CANCELED".equals(order.getStatus())
+                || "FINISHED".equals(order.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "工单 " + order.getOrderNo()
+                    + " 已是「" + order.getStatus() + "」状态，不能调整排产");
+        }
+        Long runningDispatch = dispatchMapper.selectCount(new QueryWrapper<ProdDispatch>()
+                .eq("step_id", stepId).eq("status", "RUNNING"));
+        if (runningDispatch != null && runningDispatch > 0) {
+            throw new BizException(BizException.CONFLICT,
+                    "工序「" + step.getProcName() + "」已有正在加工的派工单，不能重新指派机台");
+        }
+        MdMachine targetMachine = null;
+        if (machineId != null) {
+            targetMachine = machineMapper.selectById(machineId);
+            if (targetMachine == null) throw new BizException("机床不存在");
+            assertMachineDispatchable(targetMachine);
+        }
+        LocalDateTime newStart = planStart != null ? planStart : step.getPlanStart();
+        LocalDateTime newEnd = planEnd != null ? planEnd : step.getPlanEnd();
+        if (newStart != null && newEnd != null && newEnd.isBefore(newStart)) {
+            throw new BizException("计划结束时间不能早于计划开始时间");
+        }
+
+        if (targetMachine != null) {
+            step.setMachineId(targetMachine.getId());
+            step.setMachineCode(targetMachine.getMacCode());
+        }
+        step.setPlanStart(newStart);
+        step.setPlanEnd(newEnd);
+        if ("PENDING".equals(step.getStatus())) step.setStatus("DISPATCHED");
+        stepMapper.updateById(step);
+
+        // 未关闭派工单必须跟随工序调整，否则终端仍在旧机台看到任务
+        List<ProdDispatch> openDispatches = dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
+                .eq("step_id", stepId).in("status", List.of("DISPATCHED", "RECEIVED")));
+        for (ProdDispatch d : openDispatches) {
+            if (targetMachine != null) {
+                d.setMachineId(targetMachine.getId());
+                d.setMachineCode(targetMachine.getMacCode());
+            }
+            if (step.getPlanStart() != null) d.setPlanStart(step.getPlanStart());
+            if (step.getPlanEnd() != null) d.setPlanEnd(step.getPlanEnd());
+            dispatchMapper.updateById(d);
+        }
+        return step;
     }
 
     @Transactional
@@ -514,6 +753,42 @@ public class ProductionService {
         ProdOrderStep step = stepMapper.selectById(d.getStepId());
         if (step == null) throw new BizException(BizException.NOT_FOUND, "工序任务不存在");
         requireReportable(d, step, order);
+        BigDecimal qty = nzBd(req.qty());
+        BigDecimal defect = nzBd(req.defectQty());
+        if (qty.doubleValue() <= 0) throw new BizException("报工数量必须大于 0");
+        if (defect.signum() < 0) throw new BizException("不良数量不能为负数");
+        if (defect.compareTo(qty) > 0) throw new BizException("不良数量不能大于报工数量");
+        Double reqRun = req.runMinutes();
+        Double reqStop = req.stopMinutes();
+        if (reqRun != null && (!Double.isFinite(reqRun) || reqRun < 0)) {
+            throw new BizException("本次加工时长不能为负数");
+        }
+        if (reqStop != null && (!Double.isFinite(reqStop) || reqStop < 0)) {
+            throw new BizException("停机时长不能为负数");
+        }
+        double existingFinBefore = sumByStep(step.getId(), "qty");
+        double dispatchFinBefore = reportMapper.selectList(new QueryWrapper<ProdTaskReport>()
+                        .eq("dispatch_id", d.getId()).ne("report_type", "开工"))
+                .stream().mapToDouble(x -> nz(x.getQty())).sum();
+        double dispatchPlanQty = nz(d.getPlanQty());
+        if (dispatchPlanQty > 0 && dispatchFinBefore + qty.doubleValue() > dispatchPlanQty + 1e-9) {
+            throw new BizException("累计报工数量不能超过派工单计划数量（已报 " + dispatchFinBefore
+                    + "，本次 " + qty.doubleValue() + "，派工单计划 " + dispatchPlanQty + "）");
+        }
+        double planQty = nz(step.getPlanQty());
+        if (planQty > 0 && existingFinBefore + qty.doubleValue() > planQty + 1e-9) {
+            throw new BizException("累计报工数量不能超过计划数量（已报 " + existingFinBefore
+                    + "，本次 " + qty.doubleValue() + "，计划 " + planQty + "）");
+        }
+        // 非检验工序提前「完工」会把派工单/工序锁死在 FINISHED 导致剩余数量无法补报；
+        // 检验工序仍允许提前提交终检，判定合格但未报满时会重开派工单补报
+        if (finish && nz(step.getIsInspection()) != 1 && planQty > 0
+                && existingFinBefore + qty.doubleValue() < planQty - 1e-9) {
+            throw new BizException("累计报工数量未达到计划数量，不能提前完工（已报 " + existingFinBefore
+                    + "，本次 " + qty.doubleValue() + "，计划 " + planQty + "）");
+        }
+        BigDecimal qualified = qty.subtract(defect);
+
         LocalDateTime now = LocalDateTime.now();
         /*
          * 报工也会把工序推进到 RUNNING（见下方 step.setStatus("RUNNING")），
@@ -528,12 +803,6 @@ public class ProductionService {
             dispatchMapper.updateById(d);
             if (step.getActualStart() == null) step.setActualStart(now);
         }
-
-        BigDecimal qty = nzBd(req.qty());
-        BigDecimal defect = nzBd(req.defectQty());
-        if (qty.doubleValue() <= 0) throw new BizException("报工数量必须大于 0");
-        if (defect.doubleValue() > qty.doubleValue()) throw new BizException("不良数量不能大于报工数量");
-        BigDecimal qualified = qty.subtract(defect);
 
         /*
          * 未填「本次加工时长」时，默认从「上次报工时刻（没有则按开工时刻）」算到此刻。
@@ -553,9 +822,9 @@ public class ProductionService {
         } else {
             runFrom = now.minusMinutes(30);
         }
-        double runMinutes = req.runMinutes() == null
+        double runMinutes = reqRun == null
                 ? Math.max(1, Duration.between(runFrom, now).toMinutes())
-                : req.runMinutes();
+                : reqRun;
 
         ProdTaskReport r = new ProdTaskReport();
         r.setReportNo(CodeGen.next("RP"));
@@ -574,7 +843,7 @@ public class ProductionService {
         r.setStartTime(req.startTime() == null ? runFrom : req.startTime());
         r.setEndTime(now);
         r.setRunMinutes(BigDecimal.valueOf(runMinutes).setScale(2, RoundingMode.HALF_UP));
-        r.setStopMinutes(BigDecimal.valueOf(req.stopMinutes() == null ? 0 : req.stopMinutes()).setScale(2, RoundingMode.HALF_UP));
+        r.setStopMinutes(BigDecimal.valueOf(reqStop == null ? 0 : reqStop).setScale(2, RoundingMode.HALF_UP));
         r.setQty(qty);
         r.setQualifiedQty(qualified);
         r.setDefectQty(defect);
@@ -600,9 +869,10 @@ public class ProductionService {
         step.setDefectQty(bd(totalDef));
         step.setQualifiedQty(bd(Math.max(0, totalFin - totalDef)));
         step.setRunMinutes(bd(nz(step.getRunMinutes()) + runMinutes));
-        step.setStopMinutes(bd(nz(step.getStopMinutes()) + (req.stopMinutes() == null ? 0 : req.stopMinutes())));
+        step.setStopMinutes(bd(nz(step.getStopMinutes()) + (reqStop == null ? 0 : reqStop)));
         if (req.ncProgramNo() != null && !req.ncProgramNo().isBlank()) step.setNcProgramNo(req.ncProgramNo());
-        boolean stepCompleted = finish || totalFin >= nz(step.getPlanQty());
+        double stepPlanQty = nz(step.getPlanQty());
+        boolean stepCompleted = finish || totalFin + 1e-9 >= stepPlanQty;
         if (stepCompleted) {
             step.setStatus(nz(step.getIsInspection()) == 1 ? "INSPECTING" : "FINISHED");
             step.setActualEnd(now);
@@ -622,26 +892,32 @@ public class ProductionService {
                 .eq("order_id", order.getId()).orderByDesc("seq_no"));
         syncOrderRollup(order, all);
 
+        // 先补建序列号主档，后续自动终检单才能绑定 sn_code
+        int traceTargetPieces = Math.max(0, (int) Math.floor(totalFin + 1e-9));
+        ensureTraceSns(order, traceTargetPieces);
+
         // ---- 派工单联动 ----
         /*
-         * 工序任务一旦完成（报满计划量或显式完工），派工单必须同步关闭。
-         * 早先只有显式「完工」才关闭派工单，于是「报满计划量」的工序会留下一个
-         * RUNNING 的派工单，操作工再点一次报工就继续加数量 —— 这正是重复报工的入口。
+         * 工序完成或本张派工单报满其计划数量时，派工单都要关闭并释放机台。
+         * 分批派工时工序计划 10、首张派工单计划 4：报满 4 件后关闭首张派工单，
+         * 工序保持 RUNNING，允许为剩余 6 件新建下一张派工单继续报工。
          */
-        if (stepCompleted) {
+        double dispatchFinAfter = dispatchFinBefore + qty.doubleValue();
+        boolean dispatchCompleted = stepCompleted || finish
+                || (dispatchPlanQty > 0 && dispatchFinAfter + 1e-9 >= dispatchPlanQty);
+        if (dispatchCompleted) {
             d.setStatus("FINISHED");
             dispatchMapper.updateById(d);
             writeStatusLog(d.getMachineId(), d.getMachineCode(), "IDLE",
                     "完工：" + d.getOrderNo() + " " + d.getProcName(), d.getOrderNo(), step.getNcProgramNo());
-            // 检验工序报满后工序停在 INSPECTING，必须有一张关联该工序的终检单，
-            // 质检判定合格才能放行工序并联动工单完工；否则检验工序永远没有入口可判
-            if (nz(step.getIsInspection()) == 1) {
+            // 检验工序报满后才停在 INSPECTING，必须生成关联终检单，判定合格才能放行工序并联动工单完工
+            if (stepCompleted && nz(step.getIsInspection()) == 1) {
                 createFinalInspection(order, step, d, now);
             }
         }
 
         // ---- 追溯记录联动 ----
-        appendTraceLog(order, step, d, qty, runMinutes, all, req.toolCode(), req.toolOffsetNo());
+        appendTraceLog(order, step, d, totalFin, runMinutes, all, req.toolCode(), req.toolOffsetNo());
 
         return Map.of("reportNo", r.getReportNo(), "stepStatus", step.getStatus(),
                 "orderStatus", order.getStatus(), "finishedQty", step.getFinishedQty());
@@ -656,7 +932,7 @@ public class ProductionService {
         order.setDefectQty(bd(orderDef));
         order.setQualifiedQty(bd(Math.max(0, orderFin - orderDef)));
         boolean allDone = all.stream().allMatch(s -> "FINISHED".equals(s.getStatus()));
-        if (allDone && orderFin >= nz(order.getPlanQty())) {
+        if (allDone && orderFin + 1e-9 >= nz(order.getPlanQty())) {
             order.setStatus("FINISHED");
         } else if (!"FINISHED".equals(order.getStatus()) && !"HOLD".equals(order.getStatus())) {
             order.setStatus("IN_PROGRESS");
@@ -678,7 +954,7 @@ public class ProductionService {
         ProdOrderStep step = stepMapper.selectOne(new QueryWrapper<ProdOrderStep>()
                 .eq("id", stepId).last("FOR UPDATE"));
         if (step == null || !"INSPECTING".equals(step.getStatus())) return;
-        if (nz(step.getFinishedQty()) < nz(step.getPlanQty())) return;
+        if (nz(step.getFinishedQty()) + 1e-9 < nz(step.getPlanQty())) return;
         step.setStatus("FINISHED");
         if (step.getActualEnd() == null) step.setActualEnd(LocalDateTime.now());
         stepMapper.updateById(step);
@@ -714,6 +990,35 @@ public class ProductionService {
     }
 
     /**
+     * 为新工单按累计报工数量补建产品序列号主档。
+     * 此前只有演示数据生成器会写 trace_sn，真实新建工单报工后追溯链为空。
+     * 调用方已持有工单行锁，按顺序创建不会重复。
+     */
+    private void ensureTraceSns(ProdOrder order, int required) {
+        if (required <= 0) return;
+        Long existingCount = snMapper.selectCount(new QueryWrapper<TraceSn>().eq("order_id", order.getId()));
+        int have = existingCount == null ? 0 : existingCount.intValue();
+        if (have >= required) return;
+        String base = order.getOrderNo() == null || order.getOrderNo().isBlank()
+                ? String.valueOf(order.getId()) : order.getOrderNo();
+        String prefix = "SN-" + base + "-";
+        LocalDateTime now = LocalDateTime.now();
+        for (int i = have + 1; i <= required; i++) {
+            TraceSn t = new TraceSn();
+            t.setSnCode(prefix + String.format("%04d", i));
+            t.setOrderId(order.getId());
+            t.setOrderNo(order.getOrderNo());
+            t.setMaterialId(order.getProductMatId());
+            t.setProductCode(order.getProductCode());
+            t.setProductName(order.getProductName());
+            t.setStatus("在制");
+            t.setQcResult("待检");
+            t.setCreateTime(now);
+            snMapper.insert(t);
+        }
+    }
+
+    /**
      * 写序列号级追溯记录。
      *
      * <p>口径：序列号 = 一件产品。一次报工 N 件，就为「本工序还没有记录过的」前 N 个序列号各写一条
@@ -728,11 +1033,12 @@ public class ProductionService {
      *
      * @param allSteps 该工单的全部工序任务（用于判断是否走到了最后一道工序）
      */
-    private void appendTraceLog(ProdOrder order, ProdOrderStep step, ProdDispatch d, BigDecimal qty,
+    private void appendTraceLog(ProdOrder order, ProdOrderStep step, ProdDispatch d, double cumulativeFin,
                                 double runMinutes, List<ProdOrderStep> allSteps,
                                 String reportedToolCode, String reportedToolOffsetNo) {
-        int pieces = (int) Math.floor(nz(qty));
-        if (pieces <= 0) return;
+        // 按工序累计报工量计算应覆盖的序列号数：0.5 + 0.5 累计到 1 件时也要写入追溯记录
+        int desiredPieces = (int) Math.floor(cumulativeFin + 1e-9);
+        if (desiredPieces <= 0) return;
 
         List<TraceSn> sns = snMapper.selectList(new QueryWrapper<TraceSn>()
                 .eq("order_id", order.getId()).ne("status", "报废").orderByAsc("id"));
@@ -749,9 +1055,11 @@ public class ProductionService {
          * currentStep 会被推高，之后补报前道工序会被该条件过滤掉，追溯链永久缺一环。
          * 「本工序是否已记录过」由 covered 集合保证，currentStep 只向前推进。
          */
+        int needed = desiredPieces - covered.size();
+        if (needed <= 0) return;
         List<TraceSn> targets = sns.stream()
                 .filter(s -> !covered.contains(s.getSnCode()))
-                .limit(pieces)
+                .limit(needed)
                 .toList();
         if (targets.isEmpty()) return;
 
@@ -762,7 +1070,24 @@ public class ProductionService {
                 ? reportedToolCode : (tool == null ? null : tool.getToolCode());
         String toolOffsetNo = (reportedToolOffsetNo != null && !reportedToolOffsetNo.isBlank())
                 ? reportedToolOffsetNo : (tool == null ? null : tool.getOffsetNo());
-        boolean lastStep = allSteps.stream().allMatch(s -> s.getSeqNo() == null || s.getSeqNo() <= seqNo);
+        /*
+         * 完工判定不看「当前是否最大工序号」，而看这个序列号是否已经覆盖了工单的全部工序记录：
+         * 前序工序记录缺失、或后道先报而前道尚未补报时，序列号必须保持「在制」。
+         */
+        Set<Long> allStepIds = allSteps.stream().map(ProdOrderStep::getId)
+                .filter(Objects::nonNull).collect(Collectors.toSet());
+        Map<String, Set<Long>> loggedStepsBySn = new HashMap<>();
+        if (!allStepIds.isEmpty() && !targets.isEmpty()) {
+            List<String> snCodes = targets.stream().map(TraceSn::getSnCode).toList();
+            List<TraceLog> stepLogs = traceLogMapper.selectList(new QueryWrapper<TraceLog>()
+                    .in("step_id", allStepIds)
+                    .in("sn_code", snCodes)
+                    .select("sn_code", "step_id"));
+            for (TraceLog l : stepLogs) {
+                if (l.getStepId() == null) continue;
+                loggedStepsBySn.computeIfAbsent(l.getSnCode(), k -> new HashSet<>()).add(l.getStepId());
+            }
+        }
         LocalDateTime now = LocalDateTime.now();
         double minutesPerPiece = runMinutes / targets.size();
 
@@ -797,7 +1122,10 @@ public class ProductionService {
                 sn.setCurrentProc(step.getProcName());
                 sn.setMachineCode(d.getMachineCode());
             }
-            if (lastStep && !"完工".equals(sn.getStatus())) {
+            Set<Long> logged = loggedStepsBySn.getOrDefault(sn.getSnCode(), Set.of());
+            boolean allStepsLogged = !allStepIds.isEmpty() && allStepIds.stream()
+                    .allMatch(stepId -> stepId.equals(step.getId()) || logged.contains(stepId));
+            if (allStepsLogged && !"完工".equals(sn.getStatus())) {
                 sn.setStatus("完工");
                 sn.setCompleteTime(now);
             }
@@ -954,6 +1282,16 @@ public class ProductionService {
         if (orderId != null) lockOrder(orderId);
     }
 
+    /** 校验机台处于可派工状态：离线 / 保养 / 报警机台不能接新任务。 */
+    private void assertMachineDispatchable(MdMachine m) {
+        if (m == null) throw new BizException("机床不存在");
+        String status = m.getStatus();
+        if ("OFFLINE".equals(status) || "MAINT".equals(status) || "ALARM".equals(status)) {
+            throw new BizException(BizException.CONFLICT,
+                    "机台 " + m.getMacCode() + " 当前状态为「" + status + "」，不可派工");
+        }
+    }
+
     /** 校验机台当前没有其它 RUNNING 派工单；调用前必须已持有 {@link #lockMachine} 行锁。 */
     private void assertMachineFree(Long machineId, Long excludeDispatchId, String machineCode) {
         if (machineId == null) return;
@@ -966,8 +1304,11 @@ public class ProductionService {
         }
     }
 
-    /** 检验工序报满后自动生成终检单（含默认检验项，均为待检）。 */
+    /** 检验工序报满后自动生成终检单（含默认检验项，均为待检），单件抽样绑定对应序列号。 */
     private void createFinalInspection(ProdOrder order, ProdOrderStep step, ProdDispatch d, LocalDateTime now) {
+        TraceSn sn = snMapper.selectOne(new QueryWrapper<TraceSn>()
+                .eq("order_id", order.getId()).ne("status", "报废")
+                .orderByAsc("id").last("limit 1"));
         QcInspection ins = new QcInspection();
         ins.setInspNo(CodeGen.next("QC"));
         ins.setInspType("FINAL");
@@ -978,6 +1319,7 @@ public class ProductionService {
         ins.setMachineId(d.getMachineId());
         ins.setMachineCode(d.getMachineCode());
         ins.setProductName(order.getProductName());
+        ins.setSnCode(sn == null ? null : sn.getSnCode());
         ins.setSampleQty(1);
         ins.setQualifiedQty(0);
         ins.setDefectQty(0);
@@ -988,6 +1330,40 @@ public class ProductionService {
         ins.setConclusion("终检检验进行中");
         qcInspectionMapper.insert(ins);
         QcInspectionTemplates.insertDefaultItems(qcInspectionItemMapper, ins.getId());
+    }
+
+    /**
+     * 终检判定后同步序列号与工序追溯记录：PASS → 合格、FAIL → 不合格。
+     * 同时把检验单绑定到序列号（兼容历史未绑定 sn_code 的单件工单）。
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void syncFinalInspectionTrace(QcInspection ins, String result) {
+        if (ins == null || !"FINAL".equals(ins.getInspType())) return;
+        String snCode = ins.getSnCode();
+        if (snCode == null && ins.getOrderId() != null) {
+            Long snCount = snMapper.selectCount(new QueryWrapper<TraceSn>()
+                    .eq("order_id", ins.getOrderId()).ne("status", "报废"));
+            if (snCount != null && snCount == 1) {
+                TraceSn only = snMapper.selectOne(new QueryWrapper<TraceSn>()
+                        .eq("order_id", ins.getOrderId()).ne("status", "报废").last("limit 1"));
+                if (only != null) snCode = only.getSnCode();
+            }
+        }
+        if (snCode == null) return;
+        if (ins.getSnCode() == null) {
+            ins.setSnCode(snCode);
+            qcInspectionMapper.updateById(ins);
+        }
+        String qcResult = "PASS".equals(result) ? "合格" : "不合格";
+        TraceSn sn = snMapper.selectOne(new QueryWrapper<TraceSn>().eq("sn_code", snCode).last("limit 1"));
+        if (sn != null) {
+            sn.setQcResult(qcResult);
+            snMapper.updateById(sn);
+        }
+        UpdateWrapper<TraceLog> uw = new UpdateWrapper<TraceLog>().eq("sn_code", snCode);
+        if (ins.getStepId() != null) uw.eq("step_id", ins.getStepId());
+        uw.set("qc_result", qcResult);
+        traceLogMapper.update(null, uw);
     }
 
     /**
@@ -1065,7 +1441,13 @@ public class ProductionService {
 
     /** 补全停机记录的派生字段（时长、默认状态）。 */
     public ProdStopRecord fillStop(ProdStopRecord s) {
+        if (s.getDurationMin() != null && s.getDurationMin().signum() < 0) {
+            throw new BizException("停机时长不能为负数");
+        }
         if (s.getStartTime() != null && s.getEndTime() != null) {
+            if (s.getEndTime().isBefore(s.getStartTime())) {
+                throw new BizException("停机结束时间不能早于开始时间");
+            }
             s.setDurationMin(bd(Duration.between(s.getStartTime(), s.getEndTime()).toMinutes()));
         }
         // 没有结束时间的是「进行中」停机，默认为已关闭会导致后续 /stop/close 被当成重复关闭拒绝

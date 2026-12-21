@@ -59,8 +59,18 @@ public class StopController extends BaseCrudController<ProdStopRecord> {
 
     @Override
     protected void beforeUpdate(ProdStopRecord entity) {
-        // 更新时只在两个时间都在场的情况下重算时长，避免部分字段更新把时长清零
-        if (entity.getStartTime() != null && entity.getEndTime() != null) {
+        if (entity.getDurationMin() != null && entity.getDurationMin().signum() < 0) {
+            throw new BizException("停机时长不能为负数");
+        }
+        if (entity.getId() == null) return;
+        ProdStopRecord old = mapper.selectById(entity.getId());
+        if (old == null) return;
+        // 局部更新可能只带 startTime 或 endTime：先用库中原值补齐，再校验并重算时长
+        LocalDateTime start = entity.getStartTime() != null ? entity.getStartTime() : old.getStartTime();
+        LocalDateTime end = entity.getEndTime() != null ? entity.getEndTime() : old.getEndTime();
+        if (start != null && end != null) {
+            entity.setStartTime(start);
+            entity.setEndTime(end);
             productionService.fillStop(entity);
         }
     }
@@ -156,7 +166,11 @@ public class StopController extends BaseCrudController<ProdStopRecord> {
         if (s.getEndTime() != null || "已关闭".equals(s.getStatus())) {
             throw new BizException(BizException.CONFLICT, "该停机记录已结束，请勿重复关闭");
         }
-        s.setEndTime(LocalDateTime.now());
+        LocalDateTime endTime = LocalDateTime.now();
+        if (s.getStartTime() != null && endTime.isBefore(s.getStartTime())) {
+            throw new BizException("停机结束时间不能早于开始时间");
+        }
+        s.setEndTime(endTime);
         if (body != null && body.get("remark") != null) s.setRemark(String.valueOf(body.get("remark")));
         s.setStatus("已关闭");
         if (s.getStartTime() != null) {

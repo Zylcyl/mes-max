@@ -115,7 +115,7 @@ public class TraceController {
         res.put("operators", logs.stream().map(TraceLog::getOperator).filter(Objects::nonNull).distinct().toList());
         res.put("programs", logs.stream().map(TraceLog::getNcProgramNo).filter(Objects::nonNull).distinct().toList());
         res.put("tools", logs.stream().map(TraceLog::getToolCode).filter(Objects::nonNull).distinct().toList());
-        res.put("qualified", !"不合格".equals(sn.getQcResult()));
+        res.put("qualified", "合格".equals(sn.getQcResult()));
         return R.ok(res);
     }
 

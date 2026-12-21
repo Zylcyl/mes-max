@@ -179,6 +179,30 @@ public class OrderController extends BaseCrudController<ProdOrder> {
         return score;
     }
 
+    /** 分页查询后补充前端列表需要的工序进度摘要。 */
+    @Override
+    protected void afterPage(List<ProdOrder> orders) {
+        if (orders == null || orders.isEmpty()) return;
+        List<Long> orderIds = orders.stream().map(ProdOrder::getId).toList();
+        Map<Long, List<ProdOrderStep>> stepMap = stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
+                        .in("order_id", orderIds))
+                .stream().collect(Collectors.groupingBy(ProdOrderStep::getOrderId));
+        for (ProdOrder o : orders) {
+            List<ProdOrderStep> steps = stepMap.getOrDefault(o.getId(), List.of());
+            long done = steps.stream().filter(s -> "FINISHED".equals(s.getStatus())).count();
+            o.setStepCount(steps.size());
+            o.setStepDone((int) done);
+            o.setCurrentProc(steps.stream()
+                    .filter(s -> "RUNNING".equals(s.getStatus()) || "INSPECTING".equals(s.getStatus()))
+                    .map(ProdOrderStep::getProcName).findFirst().orElse(null));
+            o.setProgress(steps.isEmpty() ? 0L : Math.round(done * 100.0 / steps.size()));
+            double plan = o.getPlanQty() == null ? 0 : o.getPlanQty().doubleValue();
+            o.setQtyProgress(plan == 0 ? 0L
+                    : Math.min(100, Math.round((o.getFinishedQty() == null ? 0 : o.getFinishedQty().doubleValue())
+                    / plan * 100)));
+        }
+    }
+
     /** 工单详情：订单 + 工序任务 + 派工单。 */
     @GetMapping("/detail/{id}")
     public R<Map<String, Object>> detail(@PathVariable Long id) {

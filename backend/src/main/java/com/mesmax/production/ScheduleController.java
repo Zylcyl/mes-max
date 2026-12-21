@@ -114,22 +114,31 @@ public class ScheduleController {
         return R.ok("排产完成", productionService.autoSchedule(from, orderIds));
     }
 
-    /** 手动指派：把工序任务指定到机台与时间段（插单 / 调整）。 */
+    /** 手动指派：把工序任务指定到机台与时间段（插单 / 调整），同步更新未关闭派工单。 */
     @PostMapping("/assign")
     public R<ProdOrderStep> assign(@RequestBody Map<String, Object> body) {
-        Long stepId = Long.valueOf(String.valueOf(body.get("stepId")));
-        ProdOrderStep step = stepMapper.selectById(stepId);
-        if (step == null) throw new BizException("工序任务不存在");
-        if (body.get("machineId") != null && !String.valueOf(body.get("machineId")).isBlank()) {
-            MdMachine m = machineMapper.selectById(Long.valueOf(String.valueOf(body.get("machineId"))));
-            if (m == null) throw new BizException("机床不存在");
-            step.setMachineId(m.getId());
-            step.setMachineCode(m.getMacCode());
+        if (body == null || body.get("stepId") == null || String.valueOf(body.get("stepId")).isBlank()) {
+            throw new BizException("缺少工序任务 stepId");
         }
-        if (body.get("planStart") != null) step.setPlanStart(DateTimes.parse(String.valueOf(body.get("planStart"))));
-        if (body.get("planEnd") != null) step.setPlanEnd(DateTimes.parse(String.valueOf(body.get("planEnd"))));
-        if ("PENDING".equals(step.getStatus())) step.setStatus("DISPATCHED");
-        stepMapper.updateById(step);
+        Long stepId;
+        try {
+            stepId = Long.valueOf(String.valueOf(body.get("stepId")));
+        } catch (NumberFormatException e) {
+            throw new BizException("参数 stepId 必须是整数");
+        }
+        Long machineId = null;
+        if (body.get("machineId") != null && !String.valueOf(body.get("machineId")).isBlank()) {
+            try {
+                machineId = Long.valueOf(String.valueOf(body.get("machineId")));
+            } catch (NumberFormatException e) {
+                throw new BizException("参数 machineId 必须是整数");
+            }
+        }
+        LocalDateTime planStart = body.get("planStart") == null || String.valueOf(body.get("planStart")).isBlank()
+                ? null : DateTimes.parse(String.valueOf(body.get("planStart")));
+        LocalDateTime planEnd = body.get("planEnd") == null || String.valueOf(body.get("planEnd")).isBlank()
+                ? null : DateTimes.parse(String.valueOf(body.get("planEnd")));
+        ProdOrderStep step = productionService.assignStep(stepId, machineId, planStart, planEnd);
         return R.ok("排产已调整", step);
     }
 

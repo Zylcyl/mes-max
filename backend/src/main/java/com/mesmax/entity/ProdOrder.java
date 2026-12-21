@@ -41,4 +41,16 @@ public class ProdOrder {
     @TableField(fill = FieldFill.INSERT_UPDATE)
     private LocalDateTime updateTime;
     private String remark;
+
+    /** 列表摘要（非数据库字段）：工序总数、已完成工序数、当前在制工序与进度。 */
+    @TableField(exist = false)
+    private Integer stepCount;
+    @TableField(exist = false)
+    private Integer stepDone;
+    @TableField(exist = false)
+    private String currentProc;
+    @TableField(exist = false)
+    private Long progress;
+    @TableField(exist = false)
+    private Long qtyProgress;
 }
