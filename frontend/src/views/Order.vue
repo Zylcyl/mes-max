@@ -274,7 +274,7 @@ onMounted(async () => {
             </div>
           </div>
           <div class="detail__actions">
-            <IndButton v-if="auth.can('order')" variant="primary" size="sm" @click="doRelease(detail.order)">下达并展开工序</IndButton>
+            <IndButton v-if="auth.can('order') && !detail.steps.length" variant="primary" size="sm" @click="doRelease(detail.order)">下达并展开工序</IndButton>
             <IndButton variant="ghost" size="sm" @click="refreshDetail">刷新</IndButton>
           </div>
         </div>

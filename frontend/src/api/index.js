@@ -23,6 +23,7 @@ export const api = {
     matrix: () => http.get('/board/matrix'),
     trend: (days = 14) => http.get('/board/trend', { days }),
     ranking: (days = 7) => http.get('/board/ranking', { days }),
+    health: () => http.get('/board/health'),
     stream: () => http.sse('/board/stream'),
   },
 
@@ -42,6 +43,7 @@ export const api = {
     release: (id) => http.post(`/order/release/${id}`, {}),
     expand: (id) => http.post(`/order/expand/${id}`, {}),
     kitCheck: (id) => http.get(`/order/kitCheck/${id}`),
+    kitCheckBatch: (ids) => http.post('/order/kitCheck/batch', ids),
     status: (id, status) => http.post(`/order/status/${id}?status=${encodeURIComponent(status)}`, {}),
   },
 

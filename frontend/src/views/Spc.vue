@@ -96,7 +96,13 @@ const cpkTone = computed(() => {
   return v >= 1.67 ? 'run' : v >= 1.33 ? 'primary' : v >= 1.0 ? 'idle' : 'stop';
 });
 
+function hasLimits(row) {
+  return row.upperLimit !== null && row.upperLimit !== undefined
+    && row.lowerLimit !== null && row.lowerLimit !== undefined;
+}
+
 function isOut(row) {
+  if (!hasLimits(row)) return false;
   return Number(row.sampleValue) > Number(row.upperLimit) || Number(row.sampleValue) < Number(row.lowerLimit);
 }
 
@@ -185,7 +191,8 @@ onMounted(loadGroups);
         <IndTable :columns="columns" :rows="samples" dense empty-text="暂无采样数据">
           <template #cell="{ row, col }">
             <template v-if="col.key === 'judge'">
-              <IndTag :tone="isOut(row) ? 'stop' : 'run'">{{ isOut(row) ? '超差' : '合格' }}</IndTag>
+              <IndTag v-if="hasLimits(row)" :tone="isOut(row) ? 'stop' : 'run'">{{ isOut(row) ? '超差' : '合格' }}</IndTag>
+              <span v-else class="mute">—</span>
             </template>
             <template v-else-if="col.kind === 'datetime'">
               <span class="mono" style="font-size: 11px">{{ dateTime(row[col.key]) }}</span>
