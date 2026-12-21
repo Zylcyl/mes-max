@@ -35,6 +35,8 @@ const oee = ref(null);
 const stopTop = ref([]);
 const activeMachine = ref(null);
 let sse = null;
+let sseTimer = null;
+let pollTimer = null;
 
 const latestAlarm = computed(() => alarms.value.slice(0, 6));
 
@@ -97,22 +99,34 @@ function subscribe() {
         /* 忽略解析失败 */
       }
     });
+    sse.onerror = () => {
+      // EventSource 断线后浏览器不会保证重连，这里显式退避重连；期间由定时 load() 兜底
+      if (sse) {
+        sse.close();
+        sse = null;
+      }
+      if (!sseTimer) {
+        sseTimer = setTimeout(() => {
+          sseTimer = null;
+          subscribe();
+        }, 5000);
+      }
+    };
   } catch {
-    /* 忽略 */
+    /* 浏览器不支持或构造失败，交给定时轮询 */
   }
 }
 
 onMounted(() => {
   load();
   subscribe();
-  const t = setInterval(() => {
-    // SSE 断了就退回轮询，保证大屏永远不会变成一潭死水
-    if (!sse) load();
-  }, 30000);
-  onBeforeUnmount(() => clearInterval(t));
+  // overview、OEE、排名不随 SSE 机台推送更新，必须周期性整体刷新
+  pollTimer = setInterval(load, 30000);
 });
 
 onBeforeUnmount(() => {
+  if (pollTimer) clearInterval(pollTimer);
+  if (sseTimer) clearTimeout(sseTimer);
   if (sse) sse.close();
 });
 </script>

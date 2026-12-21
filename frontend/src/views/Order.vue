@@ -134,7 +134,7 @@ async function changeStatus(row, status, text) {
 function openEdit(row) {
   form.value = row
     ? { ...row }
-    : { priority: '中', orderType: '量产', planQty: 50, status: 'RELEASED', source: '手工录入' };
+    : { priority: '中', orderType: '量产', planQty: 50, status: 'PENDING', source: '手工录入' };
   editOpen.value = true;
 }
 

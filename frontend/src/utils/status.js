@@ -15,6 +15,7 @@ export const MACHINE_STATUS = {
 };
 
 export const ORDER_STATUS = {
+  PENDING: { label: '待下达', tone: 'plain' },
   RELEASED: { label: '已下达', tone: 'primary' },
   SCHEDULED: { label: '已排产', tone: 'info' },
   IN_PROGRESS: { label: '生产中', tone: 'run' },

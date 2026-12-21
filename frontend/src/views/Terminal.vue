@@ -44,8 +44,14 @@ const andonForm = ref({});
 
 const machine = computed(() => machines.value.find((m) => m.id === machineId.value) || null);
 const live = computed(() => machine.value?.live || {});
-const currentTask = computed(() => (tasks.value.pending || [])[0] || null);
-const queued = computed(() => (tasks.value.pending || []).slice(1));
+// 正在加工的派工单优先显示，其余按计划开始时间排队
+const pendingSorted = computed(() => {
+  const list = [...(tasks.value.pending || [])];
+  const rank = (t) => (t.status === 'RUNNING' ? 0 : 1);
+  return list.sort((a, b) => rank(a) - rank(b) || String(a.planStart || '').localeCompare(String(b.planStart || '')));
+});
+const currentTask = computed(() => pendingSorted.value[0] || null);
+const queued = computed(() => pendingSorted.value.slice(1));
 
 const progress = computed(() => {
   const t = currentTask.value;
