@@ -64,15 +64,58 @@ public class TerminalController {
     @GetMapping("/tasks")
     public R<Map<String, Object>> tasks(@RequestParam Long machineId,
                                         @RequestParam(required = false) Long employeeId) {
-        List<ProdDispatch> all = dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
-                .eq("machine_id", machineId).orderByAsc("plan_start").last("limit 100"));
+        // 近期流水只取 50 条给页面展示；当日产量与完工列表必须按全天记录统计，不能共用这个截断结果
+        List<ProdTaskReport> todayReports = reportMapper.selectList(new QueryWrapper<ProdTaskReport>()
+                .eq("machine_id", machineId)
+                .eq("work_date", LocalDate.now())
+                .orderByDesc("report_time"));
+        List<ProdTaskReport> reports = todayReports.size() > 50
+                ? todayReports.subList(0, 50) : todayReports;
+
+        /*
+         * 未关闭任务必须直接在 SQL 里按状态查询，不能先按计划时间取前 100 张再在内存过滤：
+         * 机台有 100 张历史已关闭派工单时，新派工单会被历史记录挤出结果集而在终端消失。
+         * 正在加工的任务还要单独取全并优先保留，不能被 100 张计划更早的待加工任务挤掉。
+         */
+        List<ProdDispatch> running = dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
+                .eq("machine_id", machineId).eq("status", "RUNNING")
+                .orderByAsc("plan_start"));
+        List<ProdDispatch> queued = dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
+                .eq("machine_id", machineId)
+                .in("status", List.of("DISPATCHED", "RECEIVED"))
+                .orderByAsc("plan_start").last("limit 100"));
+        List<ProdDispatch> pending = new ArrayList<>();
+        pending.addAll(running);
+        pending.addAll(queued);
+
+        /*
+         * 「今日已完工」必须按实际完工动作判定，而不是按计划开工日期 ——
+         * 早先用 plan_start 的日期筛选，一个计划昨天开工、今天才完工的任务会从列表里消失，
+         * 而一个「计划今天开工、实际今天没做完」的任务又会永远挂在完工列表里。
+         *
+         * 判定依据是「今天有报工记录」且「派工单已 FINISHED」：
+         * 工序报满计划量时会自动完工（那条记录的 report_type 是「报工」而不是「完工」），
+         * 只看 report_type='完工' 会把这类正常完工的工票漏掉。
+         */
+        Set<Long> finishedToday = todayReports.stream()
+                .filter(r -> r.getDispatchId() != null && !"开工".equals(r.getReportType()))
+                .map(ProdTaskReport::getDispatchId)
+                .collect(Collectors.toSet());
+        List<ProdDispatch> today = finishedToday.isEmpty() ? List.of()
+                : dispatchMapper.selectList(new QueryWrapper<ProdDispatch>()
+                        .eq("machine_id", machineId).eq("status", "FINISHED")
+                        .in("id", finishedToday).orderByAsc("plan_start"));
+
+        List<ProdDispatch> relevant = new ArrayList<>();
+        relevant.addAll(pending);
+        relevant.addAll(today);
         // 派工单不含完工数量 / 定额 / 检验标记等工序快照，从工序任务回填给终端展示与默认报工数量
-        Set<Long> stepIds = all.stream().map(ProdDispatch::getStepId)
+        Set<Long> stepIds = relevant.stream().map(ProdDispatch::getStepId)
                 .filter(Objects::nonNull).collect(Collectors.toSet());
         // 分批派工时一张工序可能对应多张派工单：已报数量必须按派工单自身统计，
         // 否则新派工单会把工序累计数量当成自己的已报量，默认补报数量被算错。
         Map<Long, BigDecimal> reportedByDispatch = new HashMap<>();
-        List<Long> dispatchIds = all.stream().map(ProdDispatch::getId)
+        List<Long> dispatchIds = relevant.stream().map(ProdDispatch::getId)
                 .filter(Objects::nonNull).collect(Collectors.toList());
         if (!dispatchIds.isEmpty()) {
             List<ProdTaskReport> dispatchReports = reportMapper.selectList(new QueryWrapper<ProdTaskReport>()
@@ -86,7 +129,7 @@ public class TerminalController {
         if (!stepIds.isEmpty()) {
             Map<Long, ProdOrderStep> stepMap = stepMapper.selectBatchIds(stepIds).stream()
                     .collect(Collectors.toMap(ProdOrderStep::getId, s -> s, (a, b) -> a));
-            for (ProdDispatch d : all) {
+            for (ProdDispatch d : relevant) {
                 d.setFinishedQty(reportedByDispatch.getOrDefault(d.getId(), BigDecimal.ZERO));
                 ProdOrderStep step = stepMap.get(d.getStepId());
                 if (step == null) continue;
@@ -97,33 +140,10 @@ public class TerminalController {
                 d.setToolRequirement(step.getToolRequirement());
             }
         }
-        List<ProdDispatch> pending = all.stream()
-                .filter(d -> List.of("DISPATCHED", "RECEIVED", "RUNNING").contains(d.getStatus())).toList();
 
-        List<ProdTaskReport> reports = reportMapper.selectList(new QueryWrapper<ProdTaskReport>()
-                .eq("machine_id", machineId)
-                .eq("work_date", LocalDate.now())
-                .orderByDesc("report_time").last("limit 50"));
-
-        /*
-         * 「今日已完工」必须按实际完工动作判定，而不是按计划开工日期 ——
-         * 早先用 plan_start 的日期筛选，一个计划昨天开工、今天才完工的任务会从列表里消失，
-         * 而一个「计划今天开工、实际今天没做完」的任务又会永远挂在完工列表里。
-         *
-         * 判定依据是「今天有报工记录」且「派工单已 FINISHED」：
-         * 工序报满计划量时会自动完工（那条记录的 report_type 是「报工」而不是「完工」），
-         * 只看 report_type='完工' 会把这类正常完工的工票漏掉。
-         */
-        Set<Long> finishedToday = reports.stream()
-                .filter(r -> r.getDispatchId() != null && !"开工".equals(r.getReportType()))
-                .map(ProdTaskReport::getDispatchId)
-                .collect(Collectors.toSet());
-        List<ProdDispatch> today = all.stream()
-                .filter(d -> "FINISHED".equals(d.getStatus()) && finishedToday.contains(d.getId())).toList();
-
-        double todayQty = reports.stream().filter(r -> !"开工".equals(r.getReportType()))
+        double todayQty = todayReports.stream().filter(r -> !"开工".equals(r.getReportType()))
                 .mapToDouble(r -> r.getQty() == null ? 0 : r.getQty().doubleValue()).sum();
-        double todayDefect = reports.stream().filter(r -> !"开工".equals(r.getReportType()))
+        double todayDefect = todayReports.stream().filter(r -> !"开工".equals(r.getReportType()))
                 .mapToDouble(r -> r.getDefectQty() == null ? 0 : r.getDefectQty().doubleValue()).sum();
 
         List<ProdAndon> andons = andonMapper.selectList(new QueryWrapper<ProdAndon>()

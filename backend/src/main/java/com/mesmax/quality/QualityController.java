@@ -288,8 +288,52 @@ public class QualityController extends BaseCrudController<QcInspection> {
             requireUnlocked(ins);
             itemMapper.delete(new QueryWrapper<QcInspectionItem>().eq("inspection_id", id));
             mapper.deleteById(id);
+            afterFinalInspectionDeleted(ins);
         }
         return R.ok("删除成功", null);
+    }
+
+    /**
+     * 删除终检单后的统一收尾：
+     * 1. 按剩余终检单重新同步被删序列号的追溯结论；
+     * 2. 若该工序剩余终检单已全部 PASS（例如删掉了最后一张待判定单），立即补做放行，
+     *    让工序与订单完工、追溯同步合格，而不是必须重新提交一次 PASS。
+     */
+    private void afterFinalInspectionDeleted(QcInspection deleted) {
+        if (deleted == null || !"FINAL".equals(deleted.getInspType()) || deleted.getStepId() == null) return;
+        if ("PASS".equals(deleted.getResult()) || "FAIL".equals(deleted.getResult())) {
+            QueryWrapper<QcInspection> qw = new QueryWrapper<QcInspection>()
+                    .eq("step_id", deleted.getStepId()).eq("insp_type", "FINAL");
+            if (deleted.getSnCode() != null) {
+                qw.eq("sn_code", deleted.getSnCode());
+            } else if (deleted.getOrderId() != null) {
+                qw.eq("order_id", deleted.getOrderId());
+            }
+            List<QcInspection> remaining = mapper.selectList(qw);
+            String result;
+            if (remaining.isEmpty()) result = "PENDING";
+            else if (remaining.stream().anyMatch(i -> "FAIL".equals(i.getResult()))) result = "FAIL";
+            else if (remaining.stream().allMatch(i -> "PASS".equals(i.getResult()))) result = "PASS";
+            else result = "PENDING";
+            productionService.syncFinalInspectionTrace(deleted, result);
+        }
+        List<QcInspection> remainingStepFinals = mapper.selectList(new QueryWrapper<QcInspection>()
+                .eq("step_id", deleted.getStepId()).eq("insp_type", "FINAL"));
+        if (remainingStepFinals.isEmpty()) return;
+        if (!remainingStepFinals.stream().allMatch(i -> "PASS".equals(i.getResult()))) return;
+        for (QcInspection passedIns : remainingStepFinals) {
+            productionService.syncFinalInspectionTrace(passedIns, "PASS");
+        }
+        ProdOrderStep step = stepMapper.selectById(deleted.getStepId());
+        if (step != null && "INSPECTING".equals(step.getStatus())) {
+            double plan = step.getPlanQty() == null ? 0 : step.getPlanQty().doubleValue();
+            double fin = step.getFinishedQty() == null ? 0 : step.getFinishedQty().doubleValue();
+            if (fin + 1e-9 >= plan) {
+                productionService.finishStepAfterInspection(step.getId());
+            } else {
+                productionService.reopenStepAfterInspection(step.getId());
+            }
+        }
     }
 
     /** 批量删除检验单：工单与检验单均按 ID 升序加锁；任一检验单已完工则整批回滚。 */
@@ -314,10 +358,15 @@ public class QualityController extends BaseCrudController<QcInspection> {
                     .eq("id", id).last("FOR UPDATE"));
             if (ins != null) requireUnlocked(ins);
         }
+        List<QcInspection> deletedInspections = new ArrayList<>();
         for (Long id : inspectionIds) {
+            QcInspection ins = mapper.selectOne(new QueryWrapper<QcInspection>()
+                    .eq("id", id).last("FOR UPDATE"));
+            if (ins != null) deletedInspections.add(ins);
             itemMapper.delete(new QueryWrapper<QcInspectionItem>().eq("inspection_id", id));
         }
         mapper.deleteBatchIds(inspectionIds);
+        for (QcInspection deleted : deletedInspections) afterFinalInspectionDeleted(deleted);
         return R.ok("批量删除成功", null);
     }
 

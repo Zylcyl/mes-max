@@ -3203,4 +3203,325 @@ class IndustrialRegressionTest {
         assertEquals(0, terminalTask.getPlanQty().subtract(terminalTask.getFinishedQty())
                 .compareTo(new BigDecimal("6")), "终端默认报工数量应为 6");
     }
+
+    // ------------------------------------------------------------------
+    // 终端任务：100 张历史派工单不能把新的未关闭任务挤出待处理列表
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void terminalTasksKeepNewDispatchWhenHistoryExceedsLimit() {
+        MdMachine machine = machineMapper.selectById(1L);
+        machine.setStatus("IDLE");
+        machine.setRunState("IDLE");
+        machineMapper.updateById(machine);
+        String tag = "T-TERM-HIST-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "终端历史任务遮挡", BigDecimal.ONE, "IN_PROGRESS");
+        ProdOrderStep step = newOrderStep(order, null, 1, "铣削", "PENDING");
+        step.setPlanStart(LocalDateTime.now().plusHours(2));
+        stepMapper.updateById(step);
+
+        LocalDateTime base = LocalDateTime.now().minusDays(3);
+        for (int i = 0; i < 100; i++) {
+            ProdDispatch old = new ProdDispatch();
+            old.setDispatchNo(tag + "-OLD-" + i);
+            old.setOrderId(order.getId());
+            old.setOrderNo(order.getOrderNo());
+            old.setProcName("历史工序" + i);
+            old.setMachineId(machine.getId());
+            old.setMachineCode(machine.getMacCode());
+            old.setPlanQty(BigDecimal.ONE);
+            old.setPlanStart(base.plusMinutes(i));
+            old.setPlanEnd(base.plusMinutes(i + 1));
+            old.setStatus("FINISHED");
+            dispatchMapper.insert(old);
+        }
+        ProdDispatch fresh = productionService.createDispatch(step.getId(), machine.getId(), null, null, BigDecimal.ONE);
+        assertEquals("DISPATCHED", fresh.getStatus());
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tasks = terminalController.tasks(machine.getId(), null).getData();
+        @SuppressWarnings("unchecked")
+        List<ProdDispatch> pending = (List<ProdDispatch>) tasks.get("pending");
+        assertEquals(1, pending.size(), "历史 100 张已关闭派工单不能挤掉新的待处理任务");
+        assertEquals(fresh.getId(), pending.get(0).getId());
+    }
+
+    // ------------------------------------------------------------------
+    // 补报后生成新终检单，同一序列号追溯必须从上次合格恢复为待检
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void newFinalInspectionAfterSupplementResetsSequenceQualifiedTrace() {
+        MdMachine machine = machineMapper.selectById(1L);
+        machine.setStatus("IDLE");
+        machine.setRunState("IDLE");
+        machineMapper.updateById(machine);
+        String tag = "T-RESET-SN-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "补报重检追溯回退", new BigDecimal("2"), "IN_PROGRESS");
+        ProdOrderStep step = newInspectionStep(order, machine, "DISPATCHED");
+        ProdDispatch d = newDispatch(order, step, machine, tag + "-DP");
+        productionService.startWork(d.getId(), null);
+        productionService.reportWork(new ProductionService.ReportRequest(
+                d.getId(), BigDecimal.ONE, BigDecimal.ZERO, 5.0, 0.0,
+                null, null, null, null, null, null, null, null, null), true);
+
+        QcInspection firstIns = latestFinalInspection(step.getId());
+        assertNotNull(firstIns);
+        assertEquals(step.getId(), firstIns.getStepId());
+        assertNotNull(firstIns.getSnCode());
+        String snCode = firstIns.getSnCode();
+        fillAndPassItems(firstIns.getId());
+        qualityController.judge(firstIns.getId(), null);
+        assertEquals("PASS", qcInspectionMapper.selectById(firstIns.getId()).getResult());
+        assertEquals("合格", snMapper.selectOne(new QueryWrapper<TraceSn>()
+                .eq("sn_code", snCode).last("limit 1")).getQcResult());
+        assertEquals(Boolean.TRUE, traceController.forward(snCode).getData().get("qualified"));
+        assertEquals("RUNNING", stepMapper.selectById(step.getId()).getStatus());
+
+        productionService.reportWork(reportReq(d.getId(), BigDecimal.ONE, BigDecimal.ZERO, 5.0, 0.0), false);
+        assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus());
+        QcInspection secondIns = latestFinalInspection(step.getId());
+        assertNotNull(secondIns);
+        assertNotEquals(firstIns.getId(), secondIns.getId());
+        assertEquals("PENDING", qcInspectionMapper.selectById(secondIns.getId()).getResult());
+        assertEquals(snCode, secondIns.getSnCode(), "新终检单应仍绑定首个序列号");
+
+        TraceSn sn = snMapper.selectOne(new QueryWrapper<TraceSn>()
+                .eq("sn_code", snCode).last("limit 1"));
+        assertEquals("待检", sn.getQcResult(), "新终检单待判定时序列号不能沿用上次合格结论");
+        List<TraceLog> logs = traceLogMapper.selectList(new QueryWrapper<TraceLog>()
+                .eq("sn_code", snCode).eq("step_id", step.getId()));
+        assertFalse(logs.isEmpty());
+        assertTrue(logs.stream().allMatch(l -> "待检".equals(l.getQcResult())),
+                "新终检单待判定时工序追溯不能沿用上次合格结论");
+        assertEquals(Boolean.FALSE, traceController.forward(snCode).getData().get("qualified"));
+    }
+
+    // ------------------------------------------------------------------
+    // 删除已通过的提前终检单后，序列号与工序追溯必须恢复待检
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void deletingPassedFinalInspectionResetsTraceQualifiedResult() {
+        MdMachine machine = machineMapper.selectById(1L);
+        machine.setStatus("IDLE");
+        machine.setRunState("IDLE");
+        machineMapper.updateById(machine);
+        String tag = "T-DEL-FINAL-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "删除终检追溯回退", new BigDecimal("5"), "IN_PROGRESS");
+        ProdOrderStep step = newInspectionStep(order, machine, "DISPATCHED");
+        ProdDispatch d = newDispatch(order, step, machine, tag + "-DP");
+        productionService.startWork(d.getId(), null);
+        productionService.reportWork(new ProductionService.ReportRequest(
+                d.getId(), new BigDecimal("2"), BigDecimal.ZERO, 5.0, 0.0,
+                null, null, null, null, null, null, null, null, null), true);
+
+        QcInspection ins = latestFinalInspection(step.getId());
+        assertNotNull(ins);
+        assertNotNull(ins.getSnCode());
+        String snCode = ins.getSnCode();
+        fillAndPassItems(ins.getId());
+        qualityController.judge(ins.getId(), null);
+        assertEquals("RUNNING", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("合格", snMapper.selectOne(new QueryWrapper<TraceSn>()
+                .eq("sn_code", snCode).last("limit 1")).getQcResult());
+
+        qualityController.delete(ins.getId());
+        assertNull(qcInspectionMapper.selectById(ins.getId()));
+        assertEquals("待检", snMapper.selectOne(new QueryWrapper<TraceSn>()
+                .eq("sn_code", snCode).last("limit 1")).getQcResult(),
+                "删除唯一已通过的终检单后序列号不能保留合格结论");
+        List<TraceLog> logs = traceLogMapper.selectList(new QueryWrapper<TraceLog>()
+                .eq("sn_code", snCode).eq("step_id", step.getId()));
+        assertFalse(logs.isEmpty());
+        assertTrue(logs.stream().allMatch(l -> "待检".equals(l.getQcResult())),
+                "删除终检单后工序追溯记录不能保留合格结论");
+        Map<String, Object> forward = traceController.forward(snCode).getData();
+        assertEquals(Boolean.FALSE, forward.get("qualified"));
+        assertTrue(((List<?>) forward.get("inspections")).isEmpty());
+    }
+
+    // ------------------------------------------------------------------
+    // 终端任务：RUNNING 任务不能被 100 张计划更早的待加工任务挤出列表
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void terminalTasksNeverDropRunningDispatchBehindQueue() {
+        MdMachine machine = machineMapper.selectById(1L);
+        String tag = "T-TERM-RUN-" + System.nanoTime();
+        LocalDateTime base = LocalDateTime.now().plusDays(1);
+        for (int i = 0; i < 100; i++) {
+            ProdDispatch q = new ProdDispatch();
+            q.setDispatchNo(tag + "-Q-" + i);
+            q.setOrderNo(tag);
+            q.setProcName("待加工" + i);
+            q.setMachineId(machine.getId());
+            q.setMachineCode(machine.getMacCode());
+            q.setPlanQty(BigDecimal.ONE);
+            q.setPlanStart(base.plusMinutes(i));
+            q.setPlanEnd(base.plusMinutes(i + 1));
+            q.setStatus(i % 2 == 0 ? "DISPATCHED" : "RECEIVED");
+            dispatchMapper.insert(q);
+        }
+        ProdDispatch running = new ProdDispatch();
+        running.setDispatchNo(tag + "-RUN");
+        running.setOrderNo(tag);
+        running.setProcName("正在加工");
+        running.setMachineId(machine.getId());
+        running.setMachineCode(machine.getMacCode());
+        running.setPlanQty(BigDecimal.ONE);
+        running.setPlanStart(base.plusDays(1));
+        running.setPlanEnd(base.plusDays(1).plusMinutes(30));
+        running.setStatus("RUNNING");
+        dispatchMapper.insert(running);
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tasks = terminalController.tasks(machine.getId(), null).getData();
+        @SuppressWarnings("unchecked")
+        List<ProdDispatch> pending = (List<ProdDispatch>) tasks.get("pending");
+        assertTrue(pending.stream().anyMatch(d -> d.getId().equals(running.getId())),
+                "RUNNING 任务不能被 100 张更早的待加工任务挤掉");
+        assertEquals(101, pending.size());
+    }
+
+    // ------------------------------------------------------------------
+    // 终端当日产量与今日完工列表：必须基于全天记录，不受近期 50 条流水截断
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void terminalTodayStatsAndFinishedListUseAllDayReports() {
+        MdMachine machine = machineMapper.selectById(1L);
+        String tag = "T-TERM-DAY-" + System.nanoTime();
+        LocalDateTime now = LocalDateTime.now();
+        List<Long> dispatchIds = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            ProdDispatch d = new ProdDispatch();
+            d.setDispatchNo(tag + "-D-" + i);
+            d.setOrderNo(tag);
+            d.setProcName("今日完工" + i);
+            d.setMachineId(machine.getId());
+            d.setMachineCode(machine.getMacCode());
+            d.setPlanQty(BigDecimal.ONE);
+            d.setPlanStart(now.minusHours(5).plusMinutes(i));
+            d.setPlanEnd(now.minusHours(5).plusMinutes(i + 1));
+            d.setStatus("FINISHED");
+            dispatchMapper.insert(d);
+            dispatchIds.add(d.getId());
+
+            ProdTaskReport r = new ProdTaskReport();
+            r.setReportNo(tag + "-R-" + i);
+            r.setDispatchId(d.getId());
+            r.setOrderNo(tag);
+            r.setMachineId(machine.getId());
+            r.setMachineCode(machine.getMacCode());
+            r.setReportType("报工");
+            r.setWorkDate(LocalDate.now());
+            r.setQty(BigDecimal.ONE);
+            r.setQualifiedQty(BigDecimal.ONE);
+            r.setDefectQty(BigDecimal.ZERO);
+            r.setReportTime(now.minusMinutes(i));
+            reportMapper.insert(r);
+        }
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tasks = terminalController.tasks(machine.getId(), null).getData();
+        assertEquals(100.0, ((Number) tasks.get("todayQty")).doubleValue(), 1e-9,
+                "当日产量必须汇总全天报工，不能只算最近 50 条");
+        @SuppressWarnings("unchecked")
+        List<ProdDispatch> finishedToday = (List<ProdDispatch>) tasks.get("finishedToday");
+        assertEquals(100, finishedToday.size(), "今日完工列表应包含全部 100 张");
+        Set<Long> finishedIds = finishedToday.stream().map(ProdDispatch::getId).collect(Collectors.toSet());
+        assertTrue(finishedIds.containsAll(dispatchIds));
+    }
+
+    // ------------------------------------------------------------------
+    // 删除最后一张待判定终检单，剩余 PASS 终检单必须立即触发放行与追溯同步
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void deletingPendingFinalInspectionReleasesWhenRemainingPassed() {
+        MdMachine machine = machineMapper.selectById(1L);
+        String tag = "T-DEL-PEND-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "删除待检触发释放", BigDecimal.ONE, "IN_PROGRESS");
+        ProdOrderStep step = newInspectionStep(order, machine, "INSPECTING");
+        step.setFinishedQty(BigDecimal.ONE);
+        step.setQualifiedQty(BigDecimal.ONE);
+        stepMapper.updateById(step);
+
+        String snCode = tag + "-SN1";
+        TraceSn sn = new TraceSn();
+        sn.setSnCode(snCode);
+        sn.setOrderId(order.getId());
+        sn.setOrderNo(order.getOrderNo());
+        sn.setStatus("在制");
+        sn.setQcResult("待检");
+        sn.setCreateTime(LocalDateTime.now());
+        snMapper.insert(sn);
+        TraceLog log = new TraceLog();
+        log.setSnCode(snCode);
+        log.setOrderId(order.getId());
+        log.setOrderNo(order.getOrderNo());
+        log.setStepId(step.getId());
+        log.setSeqNo(1);
+        log.setProcName("终检");
+        log.setQty(BigDecimal.ONE);
+        log.setQcResult("待检");
+        traceLogMapper.insert(log);
+
+        QcInspection passed = new QcInspection();
+        passed.setInspNo(tag + "-QC-PASS");
+        passed.setInspType("FINAL");
+        passed.setOrderId(order.getId());
+        passed.setOrderNo(order.getOrderNo());
+        passed.setStepId(step.getId());
+        passed.setProcName("终检");
+        passed.setSnCode(snCode);
+        passed.setSampleQty(1);
+        passed.setQualifiedQty(0);
+        passed.setDefectQty(0);
+        passed.setResult("PENDING");
+        passed.setInspTime(LocalDateTime.now());
+        qcInspectionMapper.insert(passed);
+        QcInspectionItem item = new QcInspectionItem();
+        item.setInspectionId(passed.getId());
+        item.setItemName("外径");
+        item.setItemType("DIM");
+        item.setNominalValue(BigDecimal.TEN);
+        item.setUpperTol(new BigDecimal("0.02"));
+        item.setLowerTol(new BigDecimal("-0.02"));
+        item.setMeasureValue(BigDecimal.TEN);
+        item.setResult("PASS");
+        qcInspectionItemMapper.insert(item);
+
+        QcInspection pending = new QcInspection();
+        pending.setInspNo(tag + "-QC-PEND");
+        pending.setInspType("FINAL");
+        pending.setOrderId(order.getId());
+        pending.setOrderNo(order.getOrderNo());
+        pending.setStepId(step.getId());
+        pending.setProcName("终检");
+        pending.setSnCode(snCode);
+        pending.setSampleQty(1);
+        pending.setQualifiedQty(0);
+        pending.setDefectQty(0);
+        pending.setResult("PENDING");
+        pending.setInspTime(LocalDateTime.now());
+        qcInspectionMapper.insert(pending);
+
+        qualityController.judge(passed.getId(), null);
+        assertEquals("PASS", qcInspectionMapper.selectById(passed.getId()).getResult());
+        assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus(),
+                "仍有待判定终检单时应继续等待");
+        assertEquals("待检", snMapper.selectById(sn.getId()).getQcResult());
+
+        qualityController.delete(pending.getId());
+        assertEquals("FINISHED", stepMapper.selectById(step.getId()).getStatus(),
+                "删除最后一张待判定单后剩余 PASS 应立即放行工序");
+        assertEquals("FINISHED", orderMapper.selectById(order.getId()).getStatus());
+        assertEquals("合格", snMapper.selectById(sn.getId()).getQcResult());
+        List<TraceLog> logs = traceLogMapper.selectList(new QueryWrapper<TraceLog>()
+                .eq("sn_code", snCode).eq("step_id", step.getId()));
+        assertTrue(logs.stream().allMatch(l -> "合格".equals(l.getQcResult())));
+        assertEquals(Boolean.TRUE, traceController.forward(snCode).getData().get("qualified"));
+    }
 }

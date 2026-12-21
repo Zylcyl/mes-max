@@ -1338,6 +1338,10 @@ public class ProductionService {
         ins.setConclusion("终检检验进行中");
         qcInspectionMapper.insert(ins);
         QcInspectionTemplates.insertDefaultItems(qcInspectionItemMapper, ins.getId());
+        // 同一序列号可能此前已有终检通过结论（提前终检后补报再次终检），新终检单待判定必须清掉旧的合格标记
+        if (ins.getSnCode() != null) {
+            syncFinalInspectionTrace(ins, "PENDING");
+        }
     }
 
     /**
