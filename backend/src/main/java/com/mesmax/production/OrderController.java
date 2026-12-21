@@ -239,7 +239,8 @@ public class OrderController extends BaseCrudController<ProdOrder> {
     @PostMapping("/status/{id}")
     @Transactional
     public R<Void> changeStatus(@PathVariable Long id, @RequestParam String status) {
-        ProdOrder order = mapper.selectById(id);
+        // 锁工单行，避免与报工/检验放行并发时出现「刚取消又被汇总成生产中」
+        ProdOrder order = mapper.selectOne(new QueryWrapper<ProdOrder>().eq("id", id).last("FOR UPDATE"));
         if (order == null) throw new BizException("订单不存在");
         List<String> allowed = List.of("PENDING", "RELEASED", "SCHEDULED", "IN_PROGRESS", "HOLD", "CANCELED");
         if (!allowed.contains(status)) {

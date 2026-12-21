@@ -1,6 +1,7 @@
 package com.mesmax.production;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.mesmax.board.LiveState;
 import com.mesmax.board.MachineStateRegistry;
 import com.mesmax.common.BizException;
@@ -10,6 +11,7 @@ import com.mesmax.entity.*;
 import com.mesmax.mapper.*;
 import com.mesmax.quality.QcInspectionTemplates;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -96,15 +98,27 @@ public class ProductionService {
     /** 下达工单：状态置 RELEASED，并按工艺路线展开工序任务（幂等：已展开则跳过）。 */
     @Transactional
     public Map<String, Object> releaseOrder(Long orderId) {
-        ProdOrder order = requireOrder(orderId);
+        ProdOrder order = lockOrder(orderId);
+        String status = order.getStatus() == null ? "PENDING" : order.getStatus();
+        if ("CANCELED".equals(status) || "FINISHED".equals(status)) {
+            throw new BizException(BizException.CONFLICT, "工单 " + order.getOrderNo() + " 已是「"
+                    + status + "」状态，不能下达");
+        }
+        if ("HOLD".equals(status)) {
+            throw new BizException(BizException.CONFLICT, "工单 " + order.getOrderNo() + " 已挂起，请先恢复后再下达");
+        }
+        if (!"PENDING".equals(status) && !"RELEASED".equals(status)
+                && !"SCHEDULED".equals(status) && !"IN_PROGRESS".equals(status)) {
+            throw new BizException(BizException.CONFLICT, "工单 " + order.getOrderNo() + " 当前状态为「"
+                    + status + "」，不能下达");
+        }
         Long exists = stepMapper.selectCount(new QueryWrapper<ProdOrderStep>().eq("order_id", orderId));
         int created = 0;
         if (exists == null || exists == 0) {
             created = expandSteps(order);
         }
-        // 已在生产的工单不能被「下达」打回 RELEASED（否则现场进度会被状态回退覆盖）
-        if (!"FINISHED".equals(order.getStatus()) && !"CANCELED".equals(order.getStatus())
-                && !"IN_PROGRESS".equals(order.getStatus())) {
+        // 已在排产/生产中的工单不能被「下达」打回 RELEASED（否则现场进度会被状态回退覆盖）
+        if ("PENDING".equals(status)) {
             order.setStatus("RELEASED");
             orderMapper.updateById(order);
         }
@@ -408,15 +422,15 @@ public class ProductionService {
      * 工序任务会从 FINISHED 退回 RUNNING，后续报工继续累加数量，
      * 而订单仍是「已完成」，同一张工单出现两套互相矛盾的状态。
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Map<String, Object> startWork(Long dispatchId, String ncProgramNo) {
         ProdDispatch d = lockDispatch(dispatchId);
         // 先锁机台行再做「同机是否已有 RUNNING 派工单」检查，把并发开工串行化；
         // 只在应用内做 count 再 update 会让两张并发请求同时通过检查（实测 6 张同机派工全部开工成功）
         lockMachine(d.getMachineId());
+        ProdOrder order = lockOrder(d.getOrderId());
         ProdOrderStep step = stepMapper.selectById(d.getStepId());
         if (step == null) throw new BizException("工序任务不存在");
-        ProdOrder order = requireOrder(d.getOrderId());
         requireReportable(d, step, order);
         if ("RUNNING".equals(d.getStatus())) {
             throw new BizException(BizException.CONFLICT, "派工单 " + d.getDispatchNo() + " 已开工，请勿重复开工");
@@ -477,13 +491,15 @@ public class ProductionService {
      *
      * @param finish true 表示完工（工序任务置 FINISHED，若全部工序完工则订单置 FINISHED）
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Map<String, Object> reportWork(ReportRequest req, boolean finish) {
         ProdDispatch d = lockDispatch(req.dispatchId());
         lockMachine(d.getMachineId());
+        // 跨机台同时完工同一工单的不同工序时，必须锁工单行串行化汇总：
+        // 否则两个事务各自读到对方尚未提交的工序状态，都会认为还有工序没完成，工单永远停在 IN_PROGRESS
+        ProdOrder order = lockOrder(d.getOrderId());
         ProdOrderStep step = stepMapper.selectById(d.getStepId());
         if (step == null) throw new BizException(BizException.NOT_FOUND, "工序任务不存在");
-        ProdOrder order = requireOrder(d.getOrderId());
         requireReportable(d, step, order);
         LocalDateTime now = LocalDateTime.now();
         /*
@@ -641,19 +657,46 @@ public class ProductionService {
      * <p>检验工序报满计划量时状态是 INSPECTING，此前没有任何路径把它推进到 FINISHED，
      * 导致带终检的工单永远无法完工。数量未报满的（首件放行）：放弃，由调用方改回 RUNNING。
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void finishStepAfterInspection(Long stepId) {
-        ProdOrderStep step = stepMapper.selectById(stepId);
+        ProdOrderStep probe = stepMapper.selectById(stepId);
+        if (probe == null) return;
+        ProdOrder order = lockOrder(probe.getOrderId());
+        ProdOrderStep step = stepMapper.selectOne(new QueryWrapper<ProdOrderStep>()
+                .eq("id", stepId).last("FOR UPDATE"));
         if (step == null || !"INSPECTING".equals(step.getStatus())) return;
         if (nz(step.getFinishedQty()) < nz(step.getPlanQty())) return;
         step.setStatus("FINISHED");
         if (step.getActualEnd() == null) step.setActualEnd(LocalDateTime.now());
         stepMapper.updateById(step);
-        ProdOrder order = orderMapper.selectById(step.getOrderId());
-        if (order != null) {
-            List<ProdOrderStep> all = stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
-                    .eq("order_id", order.getId()).orderByDesc("seq_no"));
-            syncOrderRollup(order, all);
+        List<ProdOrderStep> all = stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
+                .eq("order_id", order.getId()).orderByDesc("seq_no"));
+        syncOrderRollup(order, all);
+    }
+
+    /**
+     * 检验合格但未报满（例如操作工提前点了完工）：工序回到 RUNNING，并重开最近一张已关闭的派工单。
+     *
+     * <p>派工单若不重开仍是 FINISHED，终端看不到任务、补报直接 409；重开后派工单为 RECEIVED，
+     * 再次开工或报工时仍会经过同机互斥校验，不会与机台上其它加工任务冲突。
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void reopenStepAfterInspection(Long stepId) {
+        ProdOrderStep probe = stepMapper.selectById(stepId);
+        if (probe == null) return;
+        lockOrder(probe.getOrderId());
+        ProdOrderStep step = stepMapper.selectOne(new QueryWrapper<ProdOrderStep>()
+                .eq("id", stepId).last("FOR UPDATE"));
+        if (step == null || !"INSPECTING".equals(step.getStatus())) return;
+        stepMapper.update(null, new UpdateWrapper<ProdOrderStep>()
+                .eq("id", stepId)
+                .set("status", "RUNNING")
+                .set("actual_end", null));
+        ProdDispatch d = dispatchMapper.selectOne(new QueryWrapper<ProdDispatch>()
+                .eq("step_id", stepId).eq("status", "FINISHED").orderByDesc("id").last("limit 1"));
+        if (d != null) {
+            d.setStatus("RECEIVED");
+            dispatchMapper.updateById(d);
         }
     }
 
@@ -883,6 +926,14 @@ public class ProductionService {
     private void lockMachine(Long machineId) {
         if (machineId == null) return;
         machineMapper.selectOne(new QueryWrapper<MdMachine>().eq("id", machineId).last("FOR UPDATE"));
+    }
+
+    /** 锁定工单行（事务内 FOR UPDATE），把同一工单跨机台的报工/检验放行串行化。 */
+    private ProdOrder lockOrder(Long orderId) {
+        ProdOrder o = orderMapper.selectOne(new QueryWrapper<ProdOrder>()
+                .eq("id", orderId).last("FOR UPDATE"));
+        if (o == null) throw new BizException(BizException.NOT_FOUND, "生产订单不存在：" + orderId);
+        return o;
     }
 
     /** 校验机台当前没有其它 RUNNING 派工单；调用前必须已持有 {@link #lockMachine} 行锁。 */
