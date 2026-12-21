@@ -17,6 +17,7 @@ import com.mesmax.mapper.ProdOrderStepMapper;
 import com.mesmax.mapper.QcInspectionItemMapper;
 import com.mesmax.mapper.QcInspectionMapper;
 import com.mesmax.production.ProductionService;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
@@ -154,7 +155,7 @@ public class QualityController extends BaseCrudController<QcInspection> {
 
     /** 提交判定：根据检验项结果汇总检验单结论。 */
     @PostMapping("/judge/{id}")
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public R<QcInspection> judge(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
         QcInspection ins = mapper.selectById(id);
         if (ins == null) throw new BizException("检验单不存在");
@@ -178,10 +179,20 @@ public class QualityController extends BaseCrudController<QcInspection> {
 
         /*
          * 判定合格 → 放行检验工序：
-         *   · 数量已报满的检验工序（报工时置 INSPECTING）→ 置 FINISHED 并联动订单完工；
-         *   · 尚未报满的（如首件检验）→ 回到 RUNNING，允许继续批量加工。
+         *   · 只有终检单（FINAL）PASS 才能放行 INSPECTING 的工序；首件 / 巡检 PASS 不能替代终检；
+         *   · 同一工序若还有其它待判定的终检单，暂不放行；
+         *   · 数量已报满的检验工序 → 置 FINISHED 并联动订单完工；
+         *   · 尚未报满的（提前完工）→ 工序回到 RUNNING 并重开派工单，允许继续补报。
          */
-        if ("PASS".equals(ins.getResult()) && ins.getStepId() != null) {
+        if ("PASS".equals(ins.getResult()) && ins.getStepId() != null
+                && "FINAL".equals(ins.getInspType())) {
+            Long otherPendingFinal = mapper.selectCount(new QueryWrapper<QcInspection>()
+                    .eq("step_id", ins.getStepId()).eq("insp_type", "FINAL")
+                    .ne("id", ins.getId())
+                    .and(w -> w.eq("result", "PENDING").or().isNull("result")));
+            if (otherPendingFinal != null && otherPendingFinal > 0) {
+                return R.ok("判定完成：PASS（该工序仍有待判定的终检单，暂不放行）", ins);
+            }
             ProdOrderStep step = stepMapper.selectById(ins.getStepId());
             if (step != null && "INSPECTING".equals(step.getStatus())) {
                 double plan = step.getPlanQty() == null ? 0 : step.getPlanQty().doubleValue();
@@ -189,8 +200,7 @@ public class QualityController extends BaseCrudController<QcInspection> {
                 if (fin >= plan) {
                     productionService.finishStepAfterInspection(step.getId());
                 } else {
-                    step.setStatus("RUNNING");
-                    stepMapper.updateById(step);
+                    productionService.reopenStepAfterInspection(step.getId());
                 }
             }
         }
