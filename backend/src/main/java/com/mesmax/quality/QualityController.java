@@ -15,6 +15,7 @@ import com.mesmax.mapper.MdMachineMapper;
 import com.mesmax.mapper.ProdOrderStepMapper;
 import com.mesmax.mapper.QcInspectionItemMapper;
 import com.mesmax.mapper.QcInspectionMapper;
+import com.mesmax.production.ProductionService;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
@@ -40,13 +41,16 @@ public class QualityController extends BaseCrudController<QcInspection> {
     private final QcInspectionItemMapper itemMapper;
     private final ProdOrderStepMapper stepMapper;
     private final MdMachineMapper machineMapper;
+    private final ProductionService productionService;
 
     public QualityController(QcInspectionMapper mapper, QcInspectionItemMapper itemMapper,
-                             ProdOrderStepMapper stepMapper, MdMachineMapper machineMapper) {
+                             ProdOrderStepMapper stepMapper, MdMachineMapper machineMapper,
+                             ProductionService productionService) {
         this.mapper = mapper;
         this.itemMapper = itemMapper;
         this.stepMapper = stepMapper;
         this.machineMapper = machineMapper;
+        this.productionService = productionService;
     }
 
     @Override
@@ -137,7 +141,8 @@ public class QualityController extends BaseCrudController<QcInspection> {
             it.setLowerTol(new BigDecimal(def[3]).negate());
             it.setUnit(def[4]);
             it.setGaugeUsed(def[5]);
-            it.setResult("PASS");
+            // 尚未录入实测值，不能预设为合格（否则不测量直接提交判定也会全部 PASS）
+            it.setResult("PENDING");
             itemMapper.insert(it);
         }
         return R.ok("首件检验单已创建（机床：" + (machine == null ? "未分配" : machine.getMacName()) + "）", ins);
@@ -152,11 +157,16 @@ public class QualityController extends BaseCrudController<QcInspection> {
 
     /** 提交判定：根据检验项结果汇总检验单结论。 */
     @PostMapping("/judge/{id}")
+    @Transactional
     public R<QcInspection> judge(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
         QcInspection ins = mapper.selectById(id);
         if (ins == null) throw new BizException("检验单不存在");
         List<QcInspectionItem> items = itemMapper.selectList(new QueryWrapper<QcInspectionItem>()
                 .eq("inspection_id", id));
+        if (items.isEmpty()) throw new BizException("该检验单还没有检验项，无法判定");
+        long pending = items.stream()
+                .filter(i -> !"PASS".equals(i.getResult()) && !"FAIL".equals(i.getResult())).count();
+        if (pending > 0) throw new BizException("还有 " + pending + " 项检验项未录入实测值，无法判定");
         long fail = items.stream().filter(i -> "FAIL".equals(i.getResult())).count();
         ins.setResult(fail == 0 ? "PASS" : "FAIL");
         ins.setDefectQty((int) fail);
@@ -167,12 +177,22 @@ public class QualityController extends BaseCrudController<QcInspection> {
         if (body != null && body.get("conclusion") != null) ins.setConclusion(String.valueOf(body.get("conclusion")));
         mapper.updateById(ins);
 
-        // 首件合格 → 工序任务从 INSPECTING 回到 RUNNING，允许批量加工
-        if ("PASS".equals(ins.getResult()) && "FIRST".equals(ins.getInspType()) && ins.getStepId() != null) {
+        /*
+         * 判定合格 → 放行检验工序：
+         *   · 数量已报满的检验工序（报工时置 INSPECTING）→ 置 FINISHED 并联动订单完工；
+         *   · 尚未报满的（如首件检验）→ 回到 RUNNING，允许继续批量加工。
+         */
+        if ("PASS".equals(ins.getResult()) && ins.getStepId() != null) {
             ProdOrderStep step = stepMapper.selectById(ins.getStepId());
             if (step != null && "INSPECTING".equals(step.getStatus())) {
-                step.setStatus("RUNNING");
-                stepMapper.updateById(step);
+                double plan = step.getPlanQty() == null ? 0 : step.getPlanQty().doubleValue();
+                double fin = step.getFinishedQty() == null ? 0 : step.getFinishedQty().doubleValue();
+                if (fin >= plan) {
+                    productionService.finishStepAfterInspection(step.getId());
+                } else {
+                    step.setStatus("RUNNING");
+                    stepMapper.updateById(step);
+                }
             }
         }
         return R.ok("判定完成：" + ins.getResult(), ins);
@@ -191,7 +211,11 @@ public class QualityController extends BaseCrudController<QcInspection> {
         Map<String, int[]> byMachine = new LinkedHashMap<>();
         Map<String, int[]> byDay = new java.util.TreeMap<>();
         for (QcInspection i : list) {
-            int pass = "PASS".equals(i.getResult()) ? 1 : 0;
+            boolean passFlag = "PASS".equals(i.getResult());
+            boolean failFlag = "FAIL".equals(i.getResult());
+            // 待判定（PENDING）还没有结论，不参与合格率计算
+            if (!passFlag && !failFlag) continue;
+            int pass = passFlag ? 1 : 0;
             String t = switch (i.getInspType() == null ? "" : i.getInspType()) {
                 case "FIRST" -> "首件检验";
                 case "PATROL" -> "巡检";
@@ -211,13 +235,15 @@ public class QualityController extends BaseCrudController<QcInspection> {
                 byDay.get(d)[1] += 1;
             }
         }
+        long passCount = list.stream().filter(i -> "PASS".equals(i.getResult())).count();
+        long failCount = list.stream().filter(i -> "FAIL".equals(i.getResult())).count();
+        long judged = passCount + failCount;
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("days", span);
         result.put("total", list.size());
-        result.put("passCount", list.stream().filter(i -> "PASS".equals(i.getResult())).count());
-        result.put("failCount", list.stream().filter(i -> "FAIL".equals(i.getResult())).count());
-        double pass = list.stream().filter(i -> "PASS".equals(i.getResult())).count();
-        result.put("passRate", list.isEmpty() ? 0 : Math.round(pass / list.size() * 1000) / 10.0);
+        result.put("passCount", passCount);
+        result.put("failCount", failCount);
+        result.put("passRate", judged == 0 ? 0 : Math.round(passCount * 1000.0 / judged) / 10.0);
         result.put("byType", ratio(byType, "type"));
         result.put("byMachine", ratio(byMachine, "machine"));
         result.put("byDay", ratio(byDay, "day"));
