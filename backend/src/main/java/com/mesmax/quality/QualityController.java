@@ -182,6 +182,11 @@ public class QualityController extends BaseCrudController<QcInspection> {
                 .set("qualified_qty", 0)
                 .set("defect_qty", 0)
                 .set("conclusion", "检验项已变更，需重新判定"));
+        ins.setResult("PENDING");
+        // 已在终检 PASS 时同步过追溯合格，退回待判定后必须把序列号与工序记录恢复为待检
+        if ("FINAL".equals(ins.getInspType()) && ins.getStepId() != null) {
+            productionService.syncFinalInspectionTrace(ins, "PENDING");
+        }
     }
 
     @Override
@@ -398,7 +403,15 @@ public class QualityController extends BaseCrudController<QcInspection> {
                 if (otherFinalNotPass != null && otherFinalNotPass > 0) {
                     return R.ok("判定完成：PASS（该工序仍有未通过的终检单，暂不放行）", ins);
                 }
+                // 同工序可能存在多张终检单（分别绑定不同序列号）：全部通过放行时一并同步，
+                // 否则先判定的序列号会一直停留在「待检」
                 productionService.syncFinalInspectionTrace(ins, "PASS");
+                List<QcInspection> otherPassedFinals = mapper.selectList(new QueryWrapper<QcInspection>()
+                        .eq("step_id", ins.getStepId()).eq("insp_type", "FINAL")
+                        .eq("result", "PASS").ne("id", ins.getId()));
+                for (QcInspection passedIns : otherPassedFinals) {
+                    productionService.syncFinalInspectionTrace(passedIns, "PASS");
+                }
                 ProdOrderStep step = stepMapper.selectById(ins.getStepId());
                 if (step != null && "INSPECTING".equals(step.getStatus())) {
                     double plan = step.getPlanQty() == null ? 0 : step.getPlanQty().doubleValue();

@@ -984,8 +984,16 @@ public class ProductionService {
         ProdDispatch d = dispatchMapper.selectOne(new QueryWrapper<ProdDispatch>()
                 .eq("step_id", stepId).eq("status", "FINISHED").orderByDesc("id").last("limit 1"));
         if (d != null) {
-            d.setStatus("RECEIVED");
-            dispatchMapper.updateById(d);
+            // 分批派工时首张派工单可能已经报满（计划 4 报 4），不能把它重新打开，
+            // 否则会占住未关闭派工单名额，剩余数量无法新建派工单补派。
+            double dispatchPlan = nz(d.getPlanQty());
+            double dispatchFin = reportMapper.selectList(new QueryWrapper<ProdTaskReport>()
+                            .eq("dispatch_id", d.getId()).ne("report_type", "开工"))
+                    .stream().mapToDouble(r -> nz(r.getQty())).sum();
+            if (dispatchPlan <= 0 || dispatchFin + 1e-9 < dispatchPlan) {
+                d.setStatus("RECEIVED");
+                dispatchMapper.updateById(d);
+            }
         }
     }
 
@@ -1354,7 +1362,8 @@ public class ProductionService {
             ins.setSnCode(snCode);
             qcInspectionMapper.updateById(ins);
         }
-        String qcResult = "PASS".equals(result) ? "合格" : "不合格";
+        String qcResult = "PASS".equals(result) ? "合格"
+                : ("PENDING".equals(result) || "待检".equals(result)) ? "待检" : "不合格";
         TraceSn sn = snMapper.selectOne(new QueryWrapper<TraceSn>().eq("sn_code", snCode).last("limit 1"));
         if (sn != null) {
             sn.setQcResult(qcResult);

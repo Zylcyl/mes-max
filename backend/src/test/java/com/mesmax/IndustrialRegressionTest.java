@@ -2971,4 +2971,236 @@ class IndustrialRegressionTest {
         assertEquals("合格", forwardSn.getQcResult());
         assertEquals(1, ((List<?>) forward.get("inspections")).size());
     }
+
+    // ------------------------------------------------------------------
+    // 分批报工 + 提前终检：已报满的派工单不能被重开，剩余数量必须可补派
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void earlyInspectionDoesNotReopenFullyReportedDispatch() {
+        MdMachine machine = machineMapper.selectById(1L);
+        machine.setStatus("IDLE");
+        machine.setRunState("IDLE");
+        machineMapper.updateById(machine);
+        String tag = "T-EARLY-SPLIT-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "分批提前终检补派", BigDecimal.TEN, "IN_PROGRESS");
+        ProdOrderStep step = newInspectionStep(order, machine, "DISPATCHED");
+        ProdDispatch first = productionService.createDispatch(step.getId(), machine.getId(), null, null,
+                new BigDecimal("4"));
+        productionService.startWork(first.getId(), null);
+        productionService.reportWork(new ProductionService.ReportRequest(
+                first.getId(), new BigDecimal("4"), BigDecimal.ZERO, 5.0, 0.0,
+                null, null, null, null, null, null, null, null, null), true);
+        assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("FINISHED", dispatchMapper.selectById(first.getId()).getStatus());
+
+        QcInspection ins = latestFinalInspection(step.getId());
+        assertNotNull(ins);
+        fillAndPassItems(ins.getId());
+        qualityController.judge(ins.getId(), null);
+
+        assertEquals("RUNNING", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("FINISHED", dispatchMapper.selectById(first.getId()).getStatus(),
+                "已报满 4 件的首张派工单不能重开为 RECEIVED，否则剩余数量无法补派");
+
+        ProdDispatch second = productionService.createDispatch(step.getId(), machine.getId(), null, null, null);
+        assertEquals(0, second.getPlanQty().compareTo(new BigDecimal("6")),
+                "补派派工单应只覆盖剩余 6 件");
+        productionService.startWork(second.getId(), null);
+        productionService.reportWork(reportReq(second.getId(), new BigDecimal("6"), BigDecimal.ZERO, 5.0, 0.0), false);
+        assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus());
+        QcInspection ins2 = latestFinalInspection(step.getId());
+        assertNotNull(ins2);
+        assertNotEquals(ins.getId(), ins2.getId());
+        fillAndPassItems(ins2.getId());
+        qualityController.judge(ins2.getId(), null);
+        assertEquals("FINISHED", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("FINISHED", orderMapper.selectById(order.getId()).getStatus());
+    }
+
+    // ------------------------------------------------------------------
+    // 终检 PASS 后修改实测值导致退回待判定，追溯必须同步恢复为待检
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void revertingFinalInspectionClearsTraceQualifiedResult() {
+        MdMachine machine = machineMapper.selectById(1L);
+        machine.setStatus("IDLE");
+        machine.setRunState("IDLE");
+        machineMapper.updateById(machine);
+        String tag = "T-REVERT-TRACE-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "终检退回追溯回退", new BigDecimal("5"), "IN_PROGRESS");
+        ProdOrderStep step = newInspectionStep(order, machine, "DISPATCHED");
+        ProdDispatch d = newDispatch(order, step, machine, tag + "-DP");
+        productionService.startWork(d.getId(), null);
+        productionService.reportWork(new ProductionService.ReportRequest(
+                d.getId(), new BigDecimal("2"), BigDecimal.ZERO, 5.0, 0.0,
+                null, null, null, null, null, null, null, null, null), true);
+
+        QcInspection ins = latestFinalInspection(step.getId());
+        assertNotNull(ins);
+        fillAndPassItems(ins.getId());
+        qualityController.judge(ins.getId(), null);
+        assertEquals("PASS", qcInspectionMapper.selectById(ins.getId()).getResult());
+        assertNotNull(ins.getSnCode());
+        assertEquals("合格", snMapper.selectOne(new QueryWrapper<TraceSn>()
+                .eq("sn_code", ins.getSnCode()).last("limit 1")).getQcResult());
+        assertEquals(Boolean.TRUE, traceController.forward(ins.getSnCode()).getData().get("qualified"));
+
+        QcInspectionItem item = qcInspectionItemMapper.selectList(new QueryWrapper<QcInspectionItem>()
+                .eq("inspection_id", ins.getId()).orderByAsc("id").last("limit 1")).get(0);
+        BigDecimal nominal = item.getNominalValue() == null ? BigDecimal.TEN : item.getNominalValue();
+        item.setNominalValue(nominal);
+        item.setUpperTol(new BigDecimal("0.02"));
+        item.setLowerTol(new BigDecimal("-0.02"));
+        item.setMeasureValue(nominal.add(new BigDecimal("100")));
+        qualityController.saveItem(item);
+
+        assertEquals("FAIL", qcInspectionItemMapper.selectById(item.getId()).getResult());
+        QcInspection reverted = qcInspectionMapper.selectById(ins.getId());
+        assertEquals("PENDING", reverted.getResult(), "检验项变为超差后检验单应退回待判定");
+        TraceSn sn = snMapper.selectOne(new QueryWrapper<TraceSn>()
+                .eq("sn_code", ins.getSnCode()).last("limit 1"));
+        assertEquals("待检", sn.getQcResult(), "终检退回待判定后序列号不能仍显示合格");
+        List<TraceLog> logs = traceLogMapper.selectList(new QueryWrapper<TraceLog>()
+                .eq("sn_code", ins.getSnCode()).eq("step_id", step.getId()));
+        assertFalse(logs.isEmpty());
+        assertTrue(logs.stream().allMatch(l -> "待检".equals(l.getQcResult())),
+                "终检退回待判定后工序追溯记录不能仍显示合格");
+        Map<String, Object> forward = traceController.forward(ins.getSnCode()).getData();
+        assertEquals(Boolean.FALSE, forward.get("qualified"));
+    }
+
+    // ------------------------------------------------------------------
+    // 多个序列号分别终检：全部 PASS 放行时所有序列号的追溯都要同步合格
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void allPassedFinalInspectionsSyncEverySequence() {
+        MdMachine machine = machineMapper.selectById(1L);
+        String tag = "T-MULTI-SN-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "多序列终检同步", new BigDecimal("2"), "IN_PROGRESS");
+        ProdOrderStep step = newInspectionStep(order, machine, "INSPECTING");
+        step.setFinishedQty(new BigDecimal("2"));
+        step.setQualifiedQty(new BigDecimal("2"));
+        stepMapper.updateById(step);
+
+        List<TraceSn> sns = new ArrayList<>();
+        List<Long> insIds = new ArrayList<>();
+        for (int i = 1; i <= 2; i++) {
+            String snCode = tag + "-SN" + i;
+            TraceSn sn = new TraceSn();
+            sn.setSnCode(snCode);
+            sn.setOrderId(order.getId());
+            sn.setOrderNo(order.getOrderNo());
+            sn.setStatus("在制");
+            sn.setQcResult("待检");
+            sn.setCreateTime(LocalDateTime.now());
+            snMapper.insert(sn);
+            sns.add(sn);
+
+            TraceLog log = new TraceLog();
+            log.setSnCode(snCode);
+            log.setOrderId(order.getId());
+            log.setOrderNo(order.getOrderNo());
+            log.setStepId(step.getId());
+            log.setSeqNo(1);
+            log.setProcName("终检");
+            log.setQty(BigDecimal.ONE);
+            log.setQcResult("待检");
+            traceLogMapper.insert(log);
+
+            QcInspection ins = new QcInspection();
+            ins.setInspNo(tag + "-QC" + i);
+            ins.setInspType("FINAL");
+            ins.setOrderId(order.getId());
+            ins.setOrderNo(order.getOrderNo());
+            ins.setStepId(step.getId());
+            ins.setProcName("终检");
+            ins.setSnCode(snCode);
+            ins.setSampleQty(1);
+            ins.setQualifiedQty(0);
+            ins.setDefectQty(0);
+            ins.setResult("PENDING");
+            ins.setInspTime(LocalDateTime.now());
+            qcInspectionMapper.insert(ins);
+            insIds.add(ins.getId());
+
+            QcInspectionItem item = new QcInspectionItem();
+            item.setInspectionId(ins.getId());
+            item.setItemName("外径");
+            item.setItemType("DIM");
+            item.setNominalValue(BigDecimal.TEN);
+            item.setUpperTol(new BigDecimal("0.02"));
+            item.setLowerTol(new BigDecimal("-0.02"));
+            item.setMeasureValue(BigDecimal.TEN);
+            item.setResult("PASS");
+            qcInspectionItemMapper.insert(item);
+        }
+
+        qualityController.judge(insIds.get(0), null);
+        assertEquals("待检", snMapper.selectById(sns.get(0).getId()).getQcResult(),
+                "仍有其它终检单未通过时暂不放行序列号");
+        qualityController.judge(insIds.get(1), null);
+
+        assertEquals("FINISHED", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("FINISHED", orderMapper.selectById(order.getId()).getStatus());
+        for (TraceSn sn : sns) {
+            assertEquals("合格", snMapper.selectById(sn.getId()).getQcResult(),
+                    "全部终检通过后每个序列号都应同步为合格");
+            List<TraceLog> logs = traceLogMapper.selectList(new QueryWrapper<TraceLog>()
+                    .eq("sn_code", sn.getSnCode()).eq("step_id", step.getId()));
+            assertTrue(logs.stream().allMatch(l -> "合格".equals(l.getQcResult())));
+            assertEquals(Boolean.TRUE, traceController.forward(sn.getSnCode()).getData().get("qualified"));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 分批补派页面闭环：批量派工可找到 RUNNING 剩余工序，终端已报量按派工单统计
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void batchDispatchAndTerminalQuantitiesWorkForSplitDispatch() {
+        MdMachine machine = machineMapper.selectById(1L);
+        machine.setStatus("IDLE");
+        machine.setRunState("IDLE");
+        machineMapper.updateById(machine);
+        String tag = "T-SPLIT-PAGE-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "分批补派页面闭环", BigDecimal.TEN, "IN_PROGRESS");
+        ProdOrderStep step = newOrderStep(order, null, 1, "铣削", "PENDING");
+        step.setWcId(machine.getWorkCenterId());
+        stepMapper.updateById(step);
+
+        ProdDispatch first = productionService.createDispatch(step.getId(), machine.getId(), null, null,
+                new BigDecimal("4"));
+        productionService.startWork(first.getId(), null);
+        productionService.reportWork(reportReq(first.getId(), new BigDecimal("4"), BigDecimal.ZERO, 5.0, 0.0), false);
+        assertEquals("RUNNING", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("FINISHED", dispatchMapper.selectById(first.getId()).getStatus());
+
+        Map<String, Object> body = new HashMap<>();
+        body.put("wcId", machine.getWorkCenterId());
+        Map<String, Object> batch = dispatchController.batch(body).getData();
+        assertEquals(1, ((Number) batch.get("total")).intValue(), "批量派工应找到分批报工中的剩余工序");
+        assertEquals(1, ((Number) batch.get("dispatched")).intValue());
+
+        ProdDispatch second = dispatchMapper.selectOne(new QueryWrapper<ProdDispatch>()
+                .eq("step_id", step.getId()).ne("id", first.getId())
+                .orderByDesc("id").last("limit 1"));
+        assertNotNull(second);
+        assertEquals(0, second.getPlanQty().compareTo(new BigDecimal("6")));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tasks = terminalController.tasks(machine.getId(), null).getData();
+        @SuppressWarnings("unchecked")
+        List<ProdDispatch> pending = (List<ProdDispatch>) tasks.get("pending");
+        ProdDispatch terminalTask = pending.stream().filter(d -> d.getId().equals(second.getId()))
+                .findFirst().orElse(null);
+        assertNotNull(terminalTask, "终端应看到新补派的派工单");
+        assertEquals(0, terminalTask.getPlanQty().compareTo(new BigDecimal("6")));
+        assertEquals(0, terminalTask.getFinishedQty().compareTo(BigDecimal.ZERO),
+                "新派工单的已报量应为 0，不能沿用工序累计的 4 件");
+        assertEquals(0, terminalTask.getPlanQty().subtract(terminalTask.getFinishedQty())
+                .compareTo(new BigDecimal("6")), "终端默认报工数量应为 6");
+    }
 }

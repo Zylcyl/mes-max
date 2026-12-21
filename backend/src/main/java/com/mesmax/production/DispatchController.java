@@ -78,13 +78,14 @@ public class DispatchController extends BaseCrudController<ProdDispatch> {
                 .like("post", "工").orderByAsc("id"));
         if (operators.isEmpty()) throw new BizException("没有可派工的操作工，请先维护员工主数据");
 
-        // 待派工与已排产（autoSchedule/assign 置 DISPATCHED 但还没有派工单）的工序都可以批量派工。
+        // 待派工、已排产以及分批报工中（RUNNING）但尚无未关闭派工单的工序都可以批量派工。
         // 必须在 SQL 里排除已有未关闭派工单的工序：否则前 100 张已派工任务会一直占满 limit，
         // 后面的新任务永远轮不到（createDispatch 虽然会拒绝，但批量结果只剩 0 张）。
         QueryWrapper<ProdOrderStep> qw = new QueryWrapper<ProdOrderStep>()
-                .in("status", List.of("PENDING", "DISPATCHED"))
+                .in("status", List.of("PENDING", "DISPATCHED", "RUNNING"))
                 .notInSql("id", "SELECT step_id FROM prod_dispatch WHERE status IN ('DISPATCHED','RECEIVED','RUNNING') AND step_id IS NOT NULL")
                 .notInSql("order_id", "SELECT id FROM prod_order WHERE status IN ('FINISHED','CANCELED','HOLD')")
+                .apply("(plan_qty IS NULL OR plan_qty <= 0 OR finished_qty IS NULL OR finished_qty < plan_qty - 0.000000001)")
                 .orderByAsc("plan_start").last("limit 100");
         if (wcId != null) qw.eq("wc_id", wcId);
         List<ProdOrderStep> steps = stepMapper.selectList(qw);

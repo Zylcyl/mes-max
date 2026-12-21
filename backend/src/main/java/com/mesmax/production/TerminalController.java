@@ -23,6 +23,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,13 +69,27 @@ public class TerminalController {
         // 派工单不含完工数量 / 定额 / 检验标记等工序快照，从工序任务回填给终端展示与默认报工数量
         Set<Long> stepIds = all.stream().map(ProdDispatch::getStepId)
                 .filter(Objects::nonNull).collect(Collectors.toSet());
+        // 分批派工时一张工序可能对应多张派工单：已报数量必须按派工单自身统计，
+        // 否则新派工单会把工序累计数量当成自己的已报量，默认补报数量被算错。
+        Map<Long, BigDecimal> reportedByDispatch = new HashMap<>();
+        List<Long> dispatchIds = all.stream().map(ProdDispatch::getId)
+                .filter(Objects::nonNull).collect(Collectors.toList());
+        if (!dispatchIds.isEmpty()) {
+            List<ProdTaskReport> dispatchReports = reportMapper.selectList(new QueryWrapper<ProdTaskReport>()
+                    .in("dispatch_id", dispatchIds).ne("report_type", "开工"));
+            for (ProdTaskReport r : dispatchReports) {
+                if (r.getDispatchId() == null) continue;
+                reportedByDispatch.merge(r.getDispatchId(),
+                        r.getQty() == null ? BigDecimal.ZERO : r.getQty(), BigDecimal::add);
+            }
+        }
         if (!stepIds.isEmpty()) {
             Map<Long, ProdOrderStep> stepMap = stepMapper.selectBatchIds(stepIds).stream()
                     .collect(Collectors.toMap(ProdOrderStep::getId, s -> s, (a, b) -> a));
             for (ProdDispatch d : all) {
+                d.setFinishedQty(reportedByDispatch.getOrDefault(d.getId(), BigDecimal.ZERO));
                 ProdOrderStep step = stepMap.get(d.getStepId());
                 if (step == null) continue;
-                d.setFinishedQty(step.getFinishedQty());
                 d.setPieceTime(step.getPieceTime());
                 d.setNcProgramVer(step.getNcProgramVer());
                 d.setIsKeyProc(step.getIsKeyProc());
