@@ -24,7 +24,7 @@ import IndChart from '@/components/ind/IndChart.vue';
 import { api } from '@/api';
 import { CHART_COLORS, barOption } from '@/utils/chart';
 import { FAULT_TYPE_TONE, label as statusLabel, tone as statusTone } from '@/utils/status';
-import { dateTime, minutes, num } from '@/utils/format';
+import { dateTime, localIso, minutes, num } from '@/utils/format';
 import { useToast } from '@/stores/toast';
 import { useAuth } from '@/stores/auth';
 
@@ -130,7 +130,7 @@ async function submitCheck(row, result) {
     machineCode: sheet.value.machine.macCode,
     itemId: row.item.id,
     itemName: row.item.itemName,
-    checkTime: new Date().toISOString().slice(0, 19),
+    checkTime: localIso(),
     shiftName: '白班',
     result,
     abnormalDesc: result === '异常' ? '现场点检发现异常，已通知设备工程师' : null,

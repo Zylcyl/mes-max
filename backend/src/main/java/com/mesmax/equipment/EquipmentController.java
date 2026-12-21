@@ -230,6 +230,11 @@ public class EquipmentController {
     public R<EqMaintOrder> generateMaintOrder(@PathVariable Long id) {
         EqMaintPlan plan = maintPlanMapper.selectById(id);
         if (plan == null) throw new BizException("保养计划不存在");
+        Long openOrders = maintOrderMapper.selectCount(new QueryWrapper<EqMaintOrder>()
+                .eq("plan_id", plan.getId()).eq("status", "待执行"));
+        if (openOrders != null && openOrders > 0) {
+            throw new BizException(BizException.CONFLICT, "该保养计划已有待执行的保养工单，请勿重复生成");
+        }
         LocalDate base = plan.getNextDate() == null ? LocalDate.now() : plan.getNextDate();
         EqMaintOrder o = new EqMaintOrder();
         o.setMaintNo(CodeGen.next("MT"));
@@ -263,6 +268,9 @@ public class EquipmentController {
     public R<EqMaintOrder> finishMaintOrder(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
         EqMaintOrder o = maintOrderMapper.selectById(id);
         if (o == null) throw new BizException("保养工单不存在");
+        if ("已完成".equals(o.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "保养工单 " + o.getMaintNo() + " 已完成，请勿重复操作");
+        }
         LocalDateTime now = LocalDateTime.now();
         o.setActualStart(body != null && body.get("actualStart") != null
                 ? LocalDateTime.parse(String.valueOf(body.get("actualStart"))) : now.minusHours(4));
@@ -324,7 +332,10 @@ public class EquipmentController {
     @PostMapping("/fault/respond/{id}")
     public R<EqFault> respondFault(@PathVariable Long id) {
         EqFault f = require(id);
-        f.setRespondTime(LocalDateTime.now());
+        if ("已修复".equals(f.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "故障单 " + f.getFaultNo() + " 已修复关闭，不能再响应");
+        }
+        if (f.getRespondTime() == null) f.setRespondTime(LocalDateTime.now());
         f.setRepairUser(UserContext.realName());
         f.setStatus("维修中");
         faultMapper.updateById(f);
@@ -336,6 +347,9 @@ public class EquipmentController {
     @Transactional
     public R<EqFault> closeFault(@PathVariable Long id, @RequestBody Map<String, Object> body) {
         EqFault f = require(id);
+        if ("已修复".equals(f.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "故障单 " + f.getFaultNo() + " 已修复关闭，请勿重复关闭");
+        }
         LocalDateTime now = LocalDateTime.now();
         f.setRepairEndTime(now);
         if (f.getRespondTime() == null) f.setRespondTime(now);
