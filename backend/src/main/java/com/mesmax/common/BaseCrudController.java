@@ -6,6 +6,8 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.core.toolkit.StringUtils;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import org.springframework.core.ResolvableType;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.lang.reflect.Field;
@@ -79,6 +81,7 @@ public abstract class BaseCrudController<T> {
      * 若在更新时也按新增逻辑补默认值，会把派生字段（如刀具寿命占用率）依据缺失的输入重算成 0。
      */
     @PostMapping("/save")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public R<T> save(@RequestBody T entity) {
         Long id = idOf(entity);
         boolean insert = !(upsert() && id != null);
@@ -98,6 +101,7 @@ public abstract class BaseCrudController<T> {
     }
 
     @PutMapping("/update")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public R<T> update(@RequestBody T entity) {
         // 没有主键的「更新」在 updateById 里会退化成「不更新任何行」，静默返回成功最难排查
         if (idOf(entity) == null) {

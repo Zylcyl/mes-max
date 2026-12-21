@@ -110,6 +110,10 @@ public class SqlBootstrap implements ApplicationRunner {
             log.info("检测到已有数据（用户 {} 条），跳过主数据初始化", userCount);
         }
 
+        // 已有库升级：主数据初始化会因已有用户而跳过，新版本新增的基础主数据由幂等增量脚本补齐
+        int n3 = executeScript(locate("upgrade-data.sql"));
+        log.info("增量主数据迁移脚本执行完成：{} 条语句", n3);
+
         // 升级老库时 sys_sequence 可能是刚建的：取号前先对齐业务表已有最大单号
         CodeGen.reconcile();
 

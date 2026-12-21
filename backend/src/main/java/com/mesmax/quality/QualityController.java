@@ -9,10 +9,12 @@ import com.mesmax.common.CodeGen;
 import com.mesmax.common.R;
 import com.mesmax.common.UserContext;
 import com.mesmax.entity.MdMachine;
+import com.mesmax.entity.ProdOrder;
 import com.mesmax.entity.ProdOrderStep;
 import com.mesmax.entity.QcInspection;
 import com.mesmax.entity.QcInspectionItem;
 import com.mesmax.mapper.MdMachineMapper;
+import com.mesmax.mapper.ProdOrderMapper;
 import com.mesmax.mapper.ProdOrderStepMapper;
 import com.mesmax.mapper.QcInspectionItemMapper;
 import com.mesmax.mapper.QcInspectionMapper;
@@ -27,6 +29,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * 质量检验：首件 / 巡检 / 终检。
@@ -42,15 +46,17 @@ public class QualityController extends BaseCrudController<QcInspection> {
     private final QcInspectionItemMapper itemMapper;
     private final ProdOrderStepMapper stepMapper;
     private final MdMachineMapper machineMapper;
+    private final ProdOrderMapper orderMapper;
     private final ProductionService productionService;
 
     public QualityController(QcInspectionMapper mapper, QcInspectionItemMapper itemMapper,
                              ProdOrderStepMapper stepMapper, MdMachineMapper machineMapper,
-                             ProductionService productionService) {
+                             ProdOrderMapper orderMapper, ProductionService productionService) {
         this.mapper = mapper;
         this.itemMapper = itemMapper;
         this.stepMapper = stepMapper;
         this.machineMapper = machineMapper;
+        this.orderMapper = orderMapper;
         this.productionService = productionService;
     }
 
@@ -64,12 +70,103 @@ public class QualityController extends BaseCrudController<QcInspection> {
         if (entity.getInspNo() == null || entity.getInspNo().isBlank()) entity.setInspNo(CodeGen.next("QC"));
         if (entity.getInspTime() == null) entity.setInspTime(LocalDateTime.now());
         if (entity.getInspector() == null) entity.setInspector(UserContext.realName());
+        // 判定结论只能由 judge 根据检验项汇总生成；通用新增不允许自带 PASS/FAIL 混入终检放行判断
+        if (entity.getResult() != null && !"PENDING".equals(entity.getResult())) {
+            throw new BizException("检验结论只能由判定接口根据检验项生成，新建检验单不能直接写入判定结果");
+        }
+        entity.setResult("PENDING");
     }
 
     @Override
     protected void beforeUpdate(QcInspection entity) {
         // 更新仅在字段缺失时补齐，不覆盖已有值
         if (entity.getInspTime() == null) entity.setInspTime(LocalDateTime.now());
+        if (entity.getId() != null) {
+            // 通用 /save（带 id）与 /update 也必须与 saveItem/judge 相同锁序：
+            // BaseCrudController 的保存/更新方法已开启事务，此处先锁工单再锁检验单，
+            // 重新确认完工状态后才能执行 updateById，避免判定完工后又被并发改成 FAIL。
+            QcInspection probe = mapper.selectById(entity.getId());
+            if (probe != null) {
+                QcInspection current = lockInspection(probe);
+                if (current != null) {
+                    requireUnlocked(current);
+                    requireGenericFieldsUnchanged(entity, current);
+                }
+            }
+        }
+    }
+
+    /**
+     * 通用 /save 与 /update 只能修改描述性字段：判定结果由 judge 根据检验项生成，
+     * 检验类型与所属工单/工序决定放行门禁的归属，均不允许通过通用接口改写。
+     */
+    private void requireGenericFieldsUnchanged(QcInspection entity, QcInspection current) {
+        if (entity.getResult() != null && !entity.getResult().equals(current.getResult())) {
+            throw new BizException("检验结论只能由判定接口根据检验项生成，不能通过通用保存/更新直接修改");
+        }
+        if (entity.getInspType() != null && !entity.getInspType().equals(current.getInspType())) {
+            throw new BizException("检验类型不能通过通用保存/更新修改");
+        }
+        if (entity.getOrderId() != null && !entity.getOrderId().equals(current.getOrderId())) {
+            throw new BizException("检验单所属工单不能通过通用保存/更新修改");
+        }
+        if (entity.getStepId() != null && !entity.getStepId().equals(current.getStepId())) {
+            throw new BizException("检验单所属工序不能通过通用保存/更新修改");
+        }
+    }
+
+    /**
+     * 已完工工单/工序的检验记录已锁定：不得再改实测值、删除检验项或重新判定，
+     * 否则会出现「工单已 FINISHED，终检又被改成 FAIL」这类状态矛盾。
+     * 仍在 INSPECTING 的工序（包括终检失败后的复检）不受影响，可以继续录入与重新判定。
+     */
+    private boolean isLocked(QcInspection ins) {
+        if (ins == null) return false;
+        Long orderId = ins.getOrderId();
+        if (ins.getStepId() != null) {
+            ProdOrderStep step = stepMapper.selectById(ins.getStepId());
+            if (step != null) {
+                if ("FINISHED".equals(step.getStatus())) return true;
+                if (orderId == null) orderId = step.getOrderId();
+            }
+        }
+        if (orderId != null) {
+            ProdOrder order = orderMapper.selectById(orderId);
+            return order != null && "FINISHED".equals(order.getStatus());
+        }
+        return false;
+    }
+
+    private void requireUnlocked(QcInspection ins) {
+        if (isLocked(ins)) {
+            throw new BizException(BizException.CONFLICT,
+                    "关联工单/工序已完工，检验记录已锁定，不能修改实测值或重新判定");
+        }
+    }
+
+    private Long orderIdOf(QcInspection ins) {
+        if (ins == null) return null;
+        if (ins.getOrderId() != null) return ins.getOrderId();
+        if (ins.getStepId() != null) {
+            // 用 selectOne 而非 selectById，避免与 isLocked 的 selectById 命中同一 MyBatis 一级缓存
+            ProdOrderStep step = stepMapper.selectOne(new QueryWrapper<ProdOrderStep>()
+                    .eq("id", ins.getStepId()));
+            if (step != null) return step.getOrderId();
+        }
+        return null;
+    }
+
+    /**
+     * 统一加锁顺序：先锁所属工单行，再锁检验单行，返回加锁后重新读取的检验单。
+     *
+     * <p>saveItem / deleteItem / judge / delete 都要经过这里，与工单完工（工单 -> 工序）
+     * 保持同一锁序，避免并发写入与完工判定交错提交，也避免锁序相反导致死锁。
+     */
+    private QcInspection lockInspection(QcInspection probe) {
+        if (probe == null) return null;
+        productionService.lockOrderForInspection(orderIdOf(probe));
+        return mapper.selectOne(new QueryWrapper<QcInspection>()
+                .eq("id", probe.getId()).last("FOR UPDATE"));
     }
 
     @Override
@@ -86,7 +183,27 @@ public class QualityController extends BaseCrudController<QcInspection> {
 
     /** 保存检验项并自动判定。 */
     @PostMapping("/item/save")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public R<QcInspectionItem> saveItem(@RequestBody QcInspectionItem item) {
+        Long inspectionId;
+        if (item.getId() != null) {
+            QcInspectionItem old = itemMapper.selectById(item.getId());
+            if (old == null) throw new BizException(BizException.NOT_FOUND, "检验项不存在：" + item.getId());
+            inspectionId = old.getInspectionId();
+            // 归属以数据库为准：不能通过请求体改 inspectionId 把已完工检验项挪到未完工检验单来绕过锁定
+            if (item.getInspectionId() != null && !item.getInspectionId().equals(inspectionId)) {
+                throw new BizException(BizException.CONFLICT, "不能修改检验项所属的检验单");
+            }
+            item.setInspectionId(inspectionId);
+        } else {
+            inspectionId = item.getInspectionId();
+        }
+        if (inspectionId == null) throw new BizException("缺少所属检验单");
+        QcInspection probe = mapper.selectById(inspectionId);
+        if (probe == null) throw new BizException(BizException.NOT_FOUND, "检验单不存在：" + inspectionId);
+        QcInspection ins = lockInspection(probe);
+        if (ins == null) throw new BizException(BizException.NOT_FOUND, "检验单不存在：" + inspectionId);
+        requireUnlocked(ins);
         if (item.getMeasureValue() != null && item.getNominalValue() != null) {
             double v = item.getMeasureValue().doubleValue();
             double nominal = item.getNominalValue().doubleValue();
@@ -103,6 +220,11 @@ public class QualityController extends BaseCrudController<QcInspection> {
         if (item.getId() == null) {
             itemMapper.insert(item);
         } else {
+            Long exists = itemMapper.selectCount(new QueryWrapper<QcInspectionItem>()
+                    .eq("id", item.getId()));
+            if (exists == null || exists == 0) {
+                throw new BizException(BizException.NOT_FOUND, "检验项不存在：" + item.getId());
+            }
             itemMapper.updateById(item);
             if (item.getMeasureValue() == null) {
                 // updateById 默认跳过 null 字段：必须显式把旧的实测值清空，否则数据库仍保留上次的读数
@@ -116,9 +238,61 @@ public class QualityController extends BaseCrudController<QcInspection> {
     }
 
     @DeleteMapping("/item/delete/{id}")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public R<Void> deleteItem(@PathVariable Long id) {
+        QcInspectionItem item = itemMapper.selectById(id);
+        if (item == null) return R.ok("删除成功", null);
+        if (item.getInspectionId() != null) {
+            QcInspection probe = mapper.selectById(item.getInspectionId());
+            if (probe != null) requireUnlocked(lockInspection(probe));
+        }
         itemMapper.deleteById(id);
         return R.ok("删除成功", null);
+    }
+
+    /** 删除检验单：已完工检验单禁止删除，删除时同步清理检验项避免残留。 */
+    @Override
+    @DeleteMapping("/delete/{id}")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public R<Void> delete(@PathVariable Long id) {
+        QcInspection probe = mapper.selectById(id);
+        if (probe == null) return R.ok("删除成功", null);
+        QcInspection ins = lockInspection(probe);
+        if (ins != null) {
+            requireUnlocked(ins);
+            itemMapper.delete(new QueryWrapper<QcInspectionItem>().eq("inspection_id", id));
+            mapper.deleteById(id);
+        }
+        return R.ok("删除成功", null);
+    }
+
+    /** 批量删除检验单：工单与检验单均按 ID 升序加锁；任一检验单已完工则整批回滚。 */
+    @Override
+    @PostMapping("/delete/batch")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public R<Void> deleteBatch(@RequestBody List<Long> ids) {
+        Set<Long> inspectionIds = new TreeSet<>();
+        if (ids != null) {
+            for (Long id : ids) if (id != null) inspectionIds.add(id);
+        }
+        if (inspectionIds.isEmpty()) return R.ok("批量删除成功", null);
+        List<QcInspection> probes = mapper.selectBatchIds(inspectionIds);
+        Set<Long> orderIds = new TreeSet<>();
+        for (QcInspection p : probes) {
+            Long orderId = orderIdOf(p);
+            if (orderId != null) orderIds.add(orderId);
+        }
+        for (Long orderId : orderIds) productionService.lockOrderForInspection(orderId);
+        for (Long id : inspectionIds) {
+            QcInspection ins = mapper.selectOne(new QueryWrapper<QcInspection>()
+                    .eq("id", id).last("FOR UPDATE"));
+            if (ins != null) requireUnlocked(ins);
+        }
+        for (Long id : inspectionIds) {
+            itemMapper.delete(new QueryWrapper<QcInspectionItem>().eq("inspection_id", id));
+        }
+        mapper.deleteBatchIds(inspectionIds);
+        return R.ok("批量删除成功", null);
     }
 
     /** 一键创建首件检验单（带出该工序的常用检验项模板）。 */
@@ -157,8 +331,13 @@ public class QualityController extends BaseCrudController<QcInspection> {
     @PostMapping("/judge/{id}")
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public R<QcInspection> judge(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
-        QcInspection ins = mapper.selectById(id);
+        QcInspection probe = mapper.selectById(id);
+        if (probe == null) throw new BizException("检验单不存在");
+        // 先锁工单再锁检验单，然后才读取检验项与判定：与 saveItem / deleteItem 串行化，
+        // 避免判定读到旧 PASS 放行后，并发写入又把实测值改成 FAIL。
+        QcInspection ins = lockInspection(probe);
         if (ins == null) throw new BizException("检验单不存在");
+        requireUnlocked(ins);
         List<QcInspectionItem> items = itemMapper.selectList(new QueryWrapper<QcInspectionItem>()
                 .eq("inspection_id", id));
         if (items.isEmpty()) throw new BizException("该检验单还没有检验项，无法判定");
@@ -180,18 +359,18 @@ public class QualityController extends BaseCrudController<QcInspection> {
         /*
          * 判定合格 → 放行检验工序：
          *   · 只有终检单（FINAL）PASS 才能放行 INSPECTING 的工序；首件 / 巡检 PASS 不能替代终检；
-         *   · 同一工序若还有其它待判定的终检单，暂不放行；
+         *   · 同一工序只要还有其它未通过（PENDING / FAIL）的终检单，暂不放行；
          *   · 数量已报满的检验工序 → 置 FINISHED 并联动订单完工；
          *   · 尚未报满的（提前完工）→ 工序回到 RUNNING 并重开派工单，允许继续补报。
          */
         if ("PASS".equals(ins.getResult()) && ins.getStepId() != null
                 && "FINAL".equals(ins.getInspType())) {
-            Long otherPendingFinal = mapper.selectCount(new QueryWrapper<QcInspection>()
+            Long otherFinalNotPass = mapper.selectCount(new QueryWrapper<QcInspection>()
                     .eq("step_id", ins.getStepId()).eq("insp_type", "FINAL")
                     .ne("id", ins.getId())
-                    .and(w -> w.eq("result", "PENDING").or().isNull("result")));
-            if (otherPendingFinal != null && otherPendingFinal > 0) {
-                return R.ok("判定完成：PASS（该工序仍有待判定的终检单，暂不放行）", ins);
+                    .and(w -> w.isNull("result").or().ne("result", "PASS")));
+            if (otherFinalNotPass != null && otherFinalNotPass > 0) {
+                return R.ok("判定完成：PASS（该工序仍有未通过的终检单，暂不放行）", ins);
             }
             ProdOrderStep step = stepMapper.selectById(ins.getStepId());
             if (step != null && "INSPECTING".equals(step.getStatus())) {

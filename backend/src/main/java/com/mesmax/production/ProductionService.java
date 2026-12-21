@@ -328,11 +328,14 @@ public class ProductionService {
 
     @Transactional
     public ProdDispatch createDispatch(Long stepId, Long machineId, Long employeeId, Long shiftId, BigDecimal planQty) {
-        // 锁工序行，避免两个并发派工请求同时通过「无未关闭派工单」检查
+        ProdOrderStep probe = stepMapper.selectById(stepId);
+        if (probe == null) throw new BizException("工序任务不存在");
+        // 全局锁顺序：工单 → 工序/派工单 → 机台。先锁工单再锁工序行，
+        // 避免与「取消工单（先锁工单再更新工序）」并发时形成锁环
+        ProdOrder order = lockOrder(probe.getOrderId());
         ProdOrderStep step = stepMapper.selectOne(new QueryWrapper<ProdOrderStep>()
                 .eq("id", stepId).last("FOR UPDATE"));
         if (step == null) throw new BizException("工序任务不存在");
-        ProdOrder order = requireOrder(step.getOrderId());
         // DISPATCHED 可能来自排产（自动排产 / 手动指派，只分配了机台与时间、还没有派工单），
         // 是否已派工以下面的「未关闭派工单」检查为准，而不是只看工序状态
         if (!"PENDING".equals(step.getStatus()) && !"DISPATCHED".equals(step.getStatus())) {
@@ -392,6 +395,9 @@ public class ProductionService {
 
     @Transactional
     public void receiveDispatch(Long dispatchId) {
+        ProdDispatch probe = dispatchMapper.selectById(dispatchId);
+        if (probe == null) throw new BizException(BizException.NOT_FOUND, "派工单不存在：" + dispatchId);
+        lockOrder(probe.getOrderId());
         ProdDispatch d = lockDispatch(dispatchId);
         if ("FINISHED".equals(d.getStatus()) || "CANCELED".equals(d.getStatus())) {
             throw new BizException(BizException.CONFLICT, "派工单 " + d.getDispatchNo() + " 已是「"
@@ -424,11 +430,15 @@ public class ProductionService {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Map<String, Object> startWork(Long dispatchId, String ncProgramNo) {
+        ProdDispatch probe = dispatchMapper.selectById(dispatchId);
+        if (probe == null) throw new BizException(BizException.NOT_FOUND, "派工单不存在：" + dispatchId);
+        // 全局锁顺序：工单 → 派工单 → 机台。必须先锁工单再锁派工单，
+        // 否则与「取消工单（先锁工单再更新派工单）」并发时会形成锁环死锁
+        ProdOrder order = lockOrder(probe.getOrderId());
         ProdDispatch d = lockDispatch(dispatchId);
         // 先锁机台行再做「同机是否已有 RUNNING 派工单」检查，把并发开工串行化；
         // 只在应用内做 count 再 update 会让两张并发请求同时通过检查（实测 6 张同机派工全部开工成功）
         lockMachine(d.getMachineId());
-        ProdOrder order = lockOrder(d.getOrderId());
         ProdOrderStep step = stepMapper.selectById(d.getStepId());
         if (step == null) throw new BizException("工序任务不存在");
         requireReportable(d, step, order);
@@ -493,11 +503,14 @@ public class ProductionService {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Map<String, Object> reportWork(ReportRequest req, boolean finish) {
+        ProdDispatch probe = dispatchMapper.selectById(req.dispatchId());
+        if (probe == null) throw new BizException(BizException.NOT_FOUND, "派工单不存在：" + req.dispatchId());
+        // 跨机台同时完工同一工单的不同工序时，必须锁工单行串行化汇总：
+        // 否则两个事务各自读到对方尚未提交的工序状态，都会认为还有工序没完成，工单永远停在 IN_PROGRESS。
+        // 同时遵守全局锁顺序 工单 → 派工单 → 机台，避免与取消工单互相等待
+        ProdOrder order = lockOrder(probe.getOrderId());
         ProdDispatch d = lockDispatch(req.dispatchId());
         lockMachine(d.getMachineId());
-        // 跨机台同时完工同一工单的不同工序时，必须锁工单行串行化汇总：
-        // 否则两个事务各自读到对方尚未提交的工序状态，都会认为还有工序没完成，工单永远停在 IN_PROGRESS
-        ProdOrder order = lockOrder(d.getOrderId());
         ProdOrderStep step = stepMapper.selectById(d.getStepId());
         if (step == null) throw new BizException(BizException.NOT_FOUND, "工序任务不存在");
         requireReportable(d, step, order);
@@ -934,6 +947,11 @@ public class ProductionService {
                 .eq("id", orderId).last("FOR UPDATE"));
         if (o == null) throw new BizException(BizException.NOT_FOUND, "生产订单不存在：" + orderId);
         return o;
+    }
+
+    /** 供检验判定在检查/放行终检单前锁定工单行，使同一工单的检验判定串行化。 */
+    public void lockOrderForInspection(Long orderId) {
+        if (orderId != null) lockOrder(orderId);
     }
 
     /** 校验机台当前没有其它 RUNNING 派工单；调用前必须已持有 {@link #lockMachine} 行锁。 */

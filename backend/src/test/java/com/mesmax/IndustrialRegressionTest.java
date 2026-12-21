@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mesmax.board.MachineSimulator;
+import com.mesmax.boot.SqlBootstrap;
 import com.mesmax.common.BizException;
 import com.mesmax.common.CodeGen;
 import com.mesmax.common.DateTimes;
@@ -94,6 +95,7 @@ class IndustrialRegressionTest {
     @Autowired EqFaultMapper faultMapper;
     @Autowired EqMaintPlanMapper maintPlanMapper;
     @Autowired EqMaintOrderMapper maintOrderMapper;
+    @Autowired SqlBootstrap sqlBootstrap;
 
     // ------------------------------------------------------------------
     // P1: 同机开工互斥 / 接单回退 / 报工绕过
@@ -1313,6 +1315,785 @@ class IndustrialRegressionTest {
         ProdOrder done = orderMapper.selectById(saved.getId());
         assertEquals("FINISHED", done.getStatus());
         assertEquals(0, done.getFinishedQty().compareTo(new BigDecimal("5")));
+    }
+
+
+    // ------------------------------------------------------------------
+    // 两张终检单并发判定：都 PASS 时应放行一次；任一 FAIL 时不得放行
+    // ------------------------------------------------------------------
+    @Test
+    void concurrentFinalInspectionsBothPassReleaseStep() throws Exception {
+        List<Long> orderIds = new ArrayList<>();
+        List<Long> stepIds = new ArrayList<>();
+        List<Long> inspIds = new ArrayList<>();
+        try {
+            for (int round = 0; round < 12; round++) {
+                String tag = "T-CFIN-" + System.nanoTime() + "-" + round;
+                ProdOrder order = new ProdOrder();
+                order.setOrderNo(tag);
+                order.setPlanQty(new BigDecimal("5"));
+                order.setFinishedQty(BigDecimal.ZERO);
+                order.setQualifiedQty(BigDecimal.ZERO);
+                order.setDefectQty(BigDecimal.ZERO);
+                order.setStatus("IN_PROGRESS");
+                orderMapper.insert(order);
+                orderIds.add(order.getId());
+
+                ProdOrderStep step = new ProdOrderStep();
+                step.setOrderId(order.getId());
+                step.setOrderNo(tag);
+                step.setSeqNo(1);
+                step.setProcName("终检");
+                step.setPlanQty(new BigDecimal("5"));
+                step.setFinishedQty(new BigDecimal("5"));
+                step.setQualifiedQty(new BigDecimal("5"));
+                step.setDefectQty(BigDecimal.ZERO);
+                step.setIsInspection(1);
+                step.setStatus("INSPECTING");
+                stepMapper.insert(step);
+                stepIds.add(step.getId());
+
+                List<Long> pair = new ArrayList<>();
+                for (int i = 0; i < 2; i++) {
+                    QcInspection ins = new QcInspection();
+                    ins.setInspNo(tag + "-QC-" + i);
+                    ins.setInspType("FINAL");
+                    ins.setOrderId(order.getId());
+                    ins.setOrderNo(tag);
+                    ins.setStepId(step.getId());
+                    ins.setProcName("终检");
+                    ins.setSampleQty(1);
+                    ins.setQualifiedQty(0);
+                    ins.setDefectQty(0);
+                    ins.setResult("PENDING");
+                    ins.setInspTime(LocalDateTime.now());
+                    qcInspectionMapper.insert(ins);
+                    inspIds.add(ins.getId());
+                    QcInspectionItem item = new QcInspectionItem();
+                    item.setInspectionId(ins.getId());
+                    item.setItemName("外圆直径");
+                    item.setItemType("DIM");
+                    item.setNominalValue(new BigDecimal("45"));
+                    item.setUpperTol(new BigDecimal("0.02"));
+                    item.setLowerTol(new BigDecimal("-0.02"));
+                    item.setMeasureValue(new BigDecimal("45.00"));
+                    item.setResult("PASS");
+                    qcInspectionItemMapper.insert(item);
+                    pair.add(ins.getId());
+                }
+
+                ExecutorService pool = Executors.newFixedThreadPool(2);
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch go = new CountDownLatch(1);
+                CountDownLatch done = new CountDownLatch(2);
+                List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+                for (Long insId : pair) {
+                    pool.submit(() -> {
+                        ready.countDown();
+                        try {
+                            go.await();
+                            qualityController.judge(insId, null);
+                        } catch (Throwable t) {
+                            errors.add(t);
+                        } finally {
+                            done.countDown();
+                        }
+                    });
+                }
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                go.countDown();
+                assertTrue(done.await(20, TimeUnit.SECONDS));
+                pool.shutdownNow();
+                assertTrue(errors.isEmpty(), "第 " + round + " 轮并发判定不应报错：" + errors);
+                for (Long insId : pair) {
+                    assertEquals("PASS", qcInspectionMapper.selectById(insId).getResult());
+                }
+                assertEquals("FINISHED", stepMapper.selectById(step.getId()).getStatus(),
+                        "第 " + round + " 轮两张终检单都 PASS 后工序必须放行");
+                assertEquals("FINISHED", orderMapper.selectById(order.getId()).getStatus(),
+                        "第 " + round + " 轮工单应完工");
+            }
+        } finally {
+            for (Long insId : inspIds) {
+                qcInspectionItemMapper.delete(new QueryWrapper<QcInspectionItem>().eq("inspection_id", insId));
+                qcInspectionMapper.deleteById(insId);
+            }
+            for (Long id : stepIds) stepMapper.deleteById(id);
+            for (Long id : orderIds) orderMapper.deleteById(id);
+        }
+    }
+
+    @Test
+    @Transactional
+    void finalFailBlocksAnotherFinalPass() {
+        MdRouting routing = routingMapper.selectById(1L);
+        for (boolean failFirst : new boolean[]{true, false}) {
+            String tag = "T-FFAIL-" + System.nanoTime() + "-" + failFirst;
+            ProdOrder order = new ProdOrder();
+            order.setOrderNo(tag);
+            order.setPlanQty(new BigDecimal("5"));
+            order.setStatus("IN_PROGRESS");
+            order.setProductName("终检互斥测试");
+            orderMapper.insert(order);
+            ProdOrderStep step = new ProdOrderStep();
+            step.setOrderId(order.getId());
+            step.setOrderNo(tag);
+            step.setSeqNo(1);
+            step.setProcName("终检");
+            step.setPlanQty(new BigDecimal("5"));
+            step.setFinishedQty(new BigDecimal("5"));
+            step.setQualifiedQty(new BigDecimal("5"));
+            step.setDefectQty(BigDecimal.ZERO);
+            step.setIsInspection(1);
+            step.setStatus("INSPECTING");
+            stepMapper.insert(step);
+
+            Long passId = insertFinalInspection(order, step, tag + "-P", "PASS");
+            Long failId = insertFinalInspection(order, step, tag + "-F", "FAIL");
+            if (failFirst) {
+                qualityController.judge(failId, null);
+                qualityController.judge(passId, null);
+            } else {
+                qualityController.judge(passId, null);
+                qualityController.judge(failId, null);
+            }
+            assertEquals("FAIL", qcInspectionMapper.selectById(failId).getResult());
+            assertEquals("PASS", qcInspectionMapper.selectById(passId).getResult());
+            assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus(),
+                    "同一工序存在 FAIL 终检单时不能因另一张 PASS 而放行");
+            assertEquals("IN_PROGRESS", orderMapper.selectById(order.getId()).getStatus());
+
+            // 通用保存/更新不能直接把 FAIL 改成 PASS，再重判另一张 PASS 终检单也不能放行
+            QcInspection forgedUpdate = new QcInspection();
+            forgedUpdate.setId(failId);
+            forgedUpdate.setResult("PASS");
+            BizException upErr = assertThrows(BizException.class, () -> qualityController.update(forgedUpdate));
+            assertEquals(BizException.BAD_REQUEST, upErr.getCode());
+            QcInspection forgedSave = new QcInspection();
+            forgedSave.setId(failId);
+            forgedSave.setResult("PASS");
+            BizException saveErr = assertThrows(BizException.class, () -> qualityController.save(forgedSave));
+            assertEquals(BizException.BAD_REQUEST, saveErr.getCode());
+            assertEquals("FAIL", qcInspectionMapper.selectById(failId).getResult(),
+                    "通用入口被拒绝后检验单结论必须保持 FAIL");
+
+            // 修改检验类型或所属工序同样能绕过终检门禁，也必须拦截
+            QcInspection typeTamper = new QcInspection();
+            typeTamper.setId(failId);
+            typeTamper.setInspType("PATROL");
+            assertEquals(BizException.BAD_REQUEST, assertThrows(BizException.class,
+                    () -> qualityController.update(typeTamper)).getCode());
+            QcInspection stepTamper = new QcInspection();
+            stepTamper.setId(failId);
+            stepTamper.setStepId(step.getId() + 99999);
+            assertEquals(BizException.BAD_REQUEST, assertThrows(BizException.class,
+                    () -> qualityController.update(stepTamper)).getCode());
+            assertEquals("FINAL", qcInspectionMapper.selectById(failId).getInspType());
+            assertEquals(step.getId(), qcInspectionMapper.selectById(failId).getStepId());
+
+            // 仅修改非结论字段仍允许，结论保持不变
+            QcInspection edit = new QcInspection();
+            edit.setId(failId);
+            edit.setRemark("仅改备注");
+            qualityController.update(edit);
+            QcInspection afterEdit = qcInspectionMapper.selectById(failId);
+            assertEquals("FAIL", afterEdit.getResult());
+            assertEquals("仅改备注", afterEdit.getRemark());
+
+            qualityController.judge(passId, null);
+            assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus(),
+                    "FAIL 终检单仍存在时，再次判定另一张 PASS 终检单也不能放行");
+            assertEquals("IN_PROGRESS", orderMapper.selectById(order.getId()).getStatus());
+        }
+
+        // 通用新增同样不能伪造 PASS 终检单参与放行判断
+        QcInspection forgedNew = new QcInspection();
+        forgedNew.setInspNo("T-FORGED-" + System.nanoTime());
+        forgedNew.setInspType("FINAL");
+        forgedNew.setSampleQty(1);
+        forgedNew.setResult("PASS");
+        BizException createErr = assertThrows(BizException.class, () -> qualityController.save(forgedNew));
+        assertEquals(BizException.BAD_REQUEST, createErr.getCode());
+    }
+
+    private Long insertFinalInspection(ProdOrder order, ProdOrderStep step, String no, String itemResult) {
+        QcInspection ins = new QcInspection();
+        ins.setInspNo(no);
+        ins.setInspType("FINAL");
+        ins.setOrderId(order.getId());
+        ins.setOrderNo(order.getOrderNo());
+        ins.setStepId(step.getId());
+        ins.setProcName("终检");
+        ins.setSampleQty(1);
+        ins.setResult("PENDING");
+        ins.setInspTime(LocalDateTime.now());
+        qcInspectionMapper.insert(ins);
+        QcInspectionItem item = new QcInspectionItem();
+        item.setInspectionId(ins.getId());
+        item.setItemName("外圆直径");
+        item.setItemType("DIM");
+        item.setNominalValue(new BigDecimal("45"));
+        item.setUpperTol(new BigDecimal("0.02"));
+        item.setLowerTol(new BigDecimal("-0.02"));
+        item.setMeasureValue("FAIL".equals(itemResult) ? new BigDecimal("45.50") : new BigDecimal("45.00"));
+        item.setResult(itemResult);
+        qcInspectionItemMapper.insert(item);
+        return ins.getId();
+    }
+
+    // ------------------------------------------------------------------
+    // 取消工单与开工并发：锁顺序一致（工单 → 派工单 → 机台），不能死锁
+    // ------------------------------------------------------------------
+    @Test
+    void cancelAndStartConcurrentDoNotDeadlock() throws Exception {
+        MdMachine machine = machineMapper.selectById(1L);
+        String originalRunState = machine.getRunState();
+        String originalStatus = machine.getStatus();
+        List<Long> orderIds = new ArrayList<>();
+        List<Long> stepIds = new ArrayList<>();
+        List<Long> dispatchIds = new ArrayList<>();
+        List<String> orderNos = new ArrayList<>();
+        try {
+            for (int round = 0; round < 20; round++) {
+                String tag = "T-CANCEL-" + System.nanoTime() + "-" + round;
+                ProdOrder order = new ProdOrder();
+                order.setOrderNo(tag);
+                orderNos.add(tag);
+                order.setPlanQty(new BigDecimal("5"));
+                order.setFinishedQty(BigDecimal.ZERO);
+                order.setQualifiedQty(BigDecimal.ZERO);
+                order.setDefectQty(BigDecimal.ZERO);
+                order.setStatus("IN_PROGRESS");
+                orderMapper.insert(order);
+                orderIds.add(order.getId());
+
+                ProdOrderStep step = new ProdOrderStep();
+                step.setOrderId(order.getId());
+                step.setOrderNo(tag);
+                step.setSeqNo(1);
+                step.setProcName("车削");
+                step.setMachineId(machine.getId());
+                step.setMachineCode(machine.getMacCode());
+                step.setPlanQty(new BigDecimal("5"));
+                step.setFinishedQty(BigDecimal.ZERO);
+                step.setQualifiedQty(BigDecimal.ZERO);
+                step.setDefectQty(BigDecimal.ZERO);
+                step.setIsInspection(0);
+                step.setStatus("DISPATCHED");
+                stepMapper.insert(step);
+                stepIds.add(step.getId());
+
+                ProdDispatch d = new ProdDispatch();
+                d.setDispatchNo(tag + "-DP");
+                d.setOrderId(order.getId());
+                d.setOrderNo(tag);
+                d.setStepId(step.getId());
+                d.setSeqNo(1);
+                d.setProcName("车削");
+                d.setMachineId(machine.getId());
+                d.setMachineCode(machine.getMacCode());
+                d.setPlanQty(new BigDecimal("5"));
+                d.setDispatchTime(LocalDateTime.now());
+                d.setStatus("DISPATCHED");
+                dispatchMapper.insert(d);
+                dispatchIds.add(d.getId());
+
+                ExecutorService pool = Executors.newFixedThreadPool(2);
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch go = new CountDownLatch(1);
+                CountDownLatch done = new CountDownLatch(2);
+                AtomicInteger startOk = new AtomicInteger();
+                AtomicInteger cancelOk = new AtomicInteger();
+                List<Throwable> unexpected = Collections.synchronizedList(new ArrayList<>());
+                pool.submit(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        productionService.startWork(d.getId(), null);
+                        startOk.incrementAndGet();
+                    } catch (BizException e) {
+                        // 被取消拦截，属于正常结果
+                    } catch (Throwable t) {
+                        unexpected.add(t);
+                    } finally {
+                        done.countDown();
+                    }
+                });
+                pool.submit(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        orderController.changeStatus(order.getId(), "CANCELED");
+                        cancelOk.incrementAndGet();
+                    } catch (BizException e) {
+                        // 开工成功后取消被 409 拦截，属于正常结果
+                    } catch (Throwable t) {
+                        unexpected.add(t);
+                    } finally {
+                        done.countDown();
+                    }
+                });
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                go.countDown();
+                assertTrue(done.await(20, TimeUnit.SECONDS));
+                pool.shutdownNow();
+                assertTrue(unexpected.isEmpty(), "第 " + round + " 轮出现死锁或非业务异常：" + unexpected);
+                assertEquals(1, startOk.get() + cancelOk.get(),
+                        "第 " + round + " 轮开工与取消只能有一个成功");
+
+                ProdOrder afterOrder = orderMapper.selectById(order.getId());
+                ProdOrderStep afterStep = stepMapper.selectById(step.getId());
+                ProdDispatch afterDispatch = dispatchMapper.selectById(d.getId());
+                if (startOk.get() == 1) {
+                    assertEquals("IN_PROGRESS", afterOrder.getStatus());
+                    assertEquals("RUNNING", afterStep.getStatus());
+                    assertEquals("RUNNING", afterDispatch.getStatus());
+                } else {
+                    assertEquals("CANCELED", afterOrder.getStatus());
+                    assertEquals("CANCELED", afterStep.getStatus());
+                    assertEquals("CANCELED", afterDispatch.getStatus());
+                }
+
+                // 清理本轮数据，避免影响下一轮
+                reportMapper.delete(new QueryWrapper<ProdTaskReport>().eq("dispatch_id", d.getId()));
+                statusLogMapper.delete(new QueryWrapper<ProdMachineStatusLog>().eq("order_no", tag));
+                dispatchMapper.deleteById(d.getId());
+                stepMapper.deleteById(step.getId());
+                orderMapper.deleteById(order.getId());
+                dispatchIds.remove(d.getId());
+                stepIds.remove(step.getId());
+                orderIds.remove(order.getId());
+                orderNos.remove(tag);
+            }
+        } finally {
+            if (!dispatchIds.isEmpty()) {
+                reportMapper.delete(new QueryWrapper<ProdTaskReport>().in("dispatch_id", dispatchIds));
+            }
+            if (!orderNos.isEmpty()) {
+                statusLogMapper.delete(new QueryWrapper<ProdMachineStatusLog>().in("order_no", orderNos));
+            }
+            for (Long id : dispatchIds) dispatchMapper.deleteById(id);
+            for (Long id : stepIds) stepMapper.deleteById(id);
+            for (Long id : orderIds) orderMapper.deleteById(id);
+            MdMachine restore = machineMapper.selectById(machine.getId());
+            if (restore != null) {
+                restore.setRunState(originalRunState);
+                restore.setStatus(originalStatus);
+                machineMapper.updateById(restore);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 老库升级：主数据初始化被跳过后，增量脚本必须补齐新增机台且幂等
+    // ------------------------------------------------------------------
+    @Test
+    void upgradeScriptRestoresNewMachinesOnExistingDatabase() throws Exception {
+        machineMapper.delete(new QueryWrapper<MdMachine>().in("mac_code", List.of("MC-013", "MC-014")));
+        assertEquals(0L, machineMapper.selectCount(new QueryWrapper<MdMachine>().in("mac_code", List.of("MC-013", "MC-014"))));
+        sqlBootstrap.run(null);
+        assertEquals(1L, machineMapper.selectCount(new QueryWrapper<MdMachine>().eq("mac_code", "MC-013")));
+        assertEquals(1L, machineMapper.selectCount(new QueryWrapper<MdMachine>().eq("mac_code", "MC-014")));
+        // 再次执行不能产生重复机台
+        sqlBootstrap.run(null);
+        assertEquals(1L, machineMapper.selectCount(new QueryWrapper<MdMachine>().eq("mac_code", "MC-013")));
+        assertEquals(1L, machineMapper.selectCount(new QueryWrapper<MdMachine>().eq("mac_code", "MC-014")));
+    }
+
+
+    // ------------------------------------------------------------------
+    // 复检可重新判定；工单完工后检验记录必须锁定，不能改成 FAIL 造成状态矛盾
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void completedInspectionIsLockedButRetestBeforeFinishIsAllowed() {
+        MdMachine machine = machineMapper.selectById(1L);
+        String tag = "T-LOCK-" + System.nanoTime();
+        ProdOrder order = new ProdOrder();
+        order.setOrderNo(tag);
+        order.setPlanQty(new BigDecimal("5"));
+        order.setFinishedQty(BigDecimal.ZERO);
+        order.setQualifiedQty(BigDecimal.ZERO);
+        order.setDefectQty(BigDecimal.ZERO);
+        order.setStatus("IN_PROGRESS");
+        order.setProductName("完工检验锁定测试");
+        orderMapper.insert(order);
+        ProdOrderStep step = newInspectionStep(order, machine, "DISPATCHED");
+        ProdDispatch d = newDispatch(order, step, machine, tag + "-DP");
+        productionService.startWork(d.getId(), null);
+        productionService.reportWork(new ProductionService.ReportRequest(
+                d.getId(), new BigDecimal("5"), BigDecimal.ZERO, 5.0, 0.0,
+                null, null, null, null, null, null, null, null, null), false);
+        QcInspection ins = latestFinalInspection(step.getId());
+        assertNotNull(ins);
+        List<QcInspectionItem> items = qcInspectionItemMapper.selectList(new QueryWrapper<QcInspectionItem>()
+                .eq("inspection_id", ins.getId()));
+
+        // 第一次终检不合格（超差）
+        for (QcInspectionItem it : items) {
+            it.setMeasureValue(it.getNominalValue().add(BigDecimal.ONE));
+            qualityController.saveItem(it);
+        }
+        qualityController.judge(ins.getId(), null);
+        assertEquals("FAIL", qcInspectionMapper.selectById(ins.getId()).getResult());
+        assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus());
+
+        // 同一张检验单录入复检值后重新判定合格 → 正常放行
+        for (QcInspectionItem it : items) {
+            it.setMeasureValue(it.getNominalValue());
+            qualityController.saveItem(it);
+        }
+        qualityController.judge(ins.getId(), null);
+        assertEquals("PASS", qcInspectionMapper.selectById(ins.getId()).getResult());
+        assertEquals("FINISHED", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("FINISHED", orderMapper.selectById(order.getId()).getStatus());
+
+        // 完工后：修改实测值 / 删除检验项 / 重新判定都必须被 409 拦截，不能把结论改成 FAIL
+        QcInspectionItem before = qcInspectionItemMapper.selectById(items.get(0).getId());
+        QcInspectionItem attempt = new QcInspectionItem();
+        attempt.setId(before.getId());
+        attempt.setInspectionId(ins.getId());
+        attempt.setMeasureValue(before.getNominalValue().add(BigDecimal.ONE));
+        BizException saveErr = assertThrows(BizException.class, () -> qualityController.saveItem(attempt));
+        assertEquals(BizException.CONFLICT, saveErr.getCode());
+        QcInspectionItem unchanged = qcInspectionItemMapper.selectById(before.getId());
+        assertEquals(0, unchanged.getMeasureValue().compareTo(unchanged.getNominalValue()),
+                "锁定后的实测值不能被改写");
+        assertEquals("PASS", unchanged.getResult());
+
+        BizException deleteErr = assertThrows(BizException.class,
+                () -> qualityController.deleteItem(before.getId()));
+        assertEquals(BizException.CONFLICT, deleteErr.getCode());
+
+        BizException judgeErr = assertThrows(BizException.class,
+                () -> qualityController.judge(ins.getId(), null));
+        assertEquals(BizException.CONFLICT, judgeErr.getCode());
+        assertEquals("PASS", qcInspectionMapper.selectById(ins.getId()).getResult());
+        assertEquals("FINISHED", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("FINISHED", orderMapper.selectById(order.getId()).getStatus());
+
+        // 通用 /qc/update 与 /qc/save（带 id）同样不能绕锁定改判定结果
+        QcInspection genericUpdate = new QcInspection();
+        genericUpdate.setId(ins.getId());
+        genericUpdate.setResult("FAIL");
+        BizException putErr = assertThrows(BizException.class, () -> qualityController.update(genericUpdate));
+        assertEquals(BizException.CONFLICT, putErr.getCode());
+        QcInspection genericSave = new QcInspection();
+        genericSave.setId(ins.getId());
+        genericSave.setResult("FAIL");
+        BizException postErr = assertThrows(BizException.class, () -> qualityController.save(genericSave));
+        assertEquals(BizException.CONFLICT, postErr.getCode());
+        assertEquals("PASS", qcInspectionMapper.selectById(ins.getId()).getResult());
+
+        // 篡改 inspectionId，企图把已完工检验项挪到另一张未完工检验单来绕过锁定
+        QcInspection other = new QcInspection();
+        other.setInspNo(tag + "-OTHER");
+        other.setInspType("FINAL");
+        other.setSampleQty(1);
+        other.setQualifiedQty(0);
+        other.setDefectQty(0);
+        other.setResult("PENDING");
+        other.setInspTime(LocalDateTime.now());
+        qcInspectionMapper.insert(other);
+
+        QcInspectionItem hijack = new QcInspectionItem();
+        hijack.setId(before.getId());
+        hijack.setInspectionId(other.getId());
+        hijack.setNominalValue(before.getNominalValue());
+        hijack.setMeasureValue(before.getNominalValue().add(BigDecimal.ONE));
+        BizException moveErr = assertThrows(BizException.class, () -> qualityController.saveItem(hijack));
+        assertEquals(BizException.CONFLICT, moveErr.getCode());
+        QcInspectionItem afterHijack = qcInspectionItemMapper.selectById(before.getId());
+        assertEquals(ins.getId(), afterHijack.getInspectionId(), "检验项归属不能通过请求体被修改");
+        assertEquals("PASS", afterHijack.getResult());
+        assertEquals(0, afterHijack.getMeasureValue().compareTo(afterHijack.getNominalValue()));
+
+        // 通用删除入口同样受锁定保护，批量删除中任一已完工则整批拒绝
+        BizException delErr = assertThrows(BizException.class, () -> qualityController.delete(ins.getId()));
+        assertEquals(BizException.CONFLICT, delErr.getCode());
+        BizException batchErr = assertThrows(BizException.class,
+                () -> qualityController.deleteBatch(List.of(ins.getId(), other.getId())));
+        assertEquals(BizException.CONFLICT, batchErr.getCode());
+        assertNotNull(qcInspectionMapper.selectById(ins.getId()));
+        assertNotNull(qcInspectionMapper.selectById(other.getId()), "批量删除被拦截时不应部分生效");
+        assertNotNull(qcInspectionItemMapper.selectById(before.getId()));
+
+        // 未完工检验单允许删除，且关联检验项一并清理，不能遗留孤儿记录
+        QcInspectionItem otherItem = new QcInspectionItem();
+        otherItem.setInspectionId(other.getId());
+        otherItem.setItemName("外圆直径");
+        otherItem.setMeasureValue(new BigDecimal("45.00"));
+        otherItem.setResult("PENDING");
+        qcInspectionItemMapper.insert(otherItem);
+        qualityController.delete(other.getId());
+        assertNull(qcInspectionMapper.selectById(other.getId()));
+        assertNull(qcInspectionItemMapper.selectById(otherItem.getId()), "删除检验单时应同步清理检验项");
+    }
+
+    // ------------------------------------------------------------------
+    // 通用 /qc/save（带 id）与 /qc/update 与终检判定并发：同样不能留下 FINISHED + FAIL
+    // ------------------------------------------------------------------
+    @Test
+    void concurrentGenericSaveUpdateAndJudgeNeverLeaveFinishedOrderWithFailInspection() throws Exception {
+        List<Long> orderIds = new ArrayList<>();
+        List<Long> stepIds = new ArrayList<>();
+        List<Long> inspIds = new ArrayList<>();
+        List<Long> itemIds = new ArrayList<>();
+        try {
+            for (String entrance : List.of("save", "update")) {
+                for (int round = 0; round < 16; round++) {
+                    String tag = "T-CGEN-" + entrance + "-" + System.nanoTime() + "-" + round;
+                    ProdOrder order = new ProdOrder();
+                    order.setOrderNo(tag);
+                    order.setPlanQty(new BigDecimal("5"));
+                    order.setFinishedQty(BigDecimal.ZERO);
+                    order.setQualifiedQty(BigDecimal.ZERO);
+                    order.setDefectQty(BigDecimal.ZERO);
+                    order.setStatus("IN_PROGRESS");
+                    order.setProductName("通用保存并发测试");
+                    orderMapper.insert(order);
+                    orderIds.add(order.getId());
+
+                    ProdOrderStep step = new ProdOrderStep();
+                    step.setOrderId(order.getId());
+                    step.setOrderNo(tag);
+                    step.setSeqNo(1);
+                    step.setProcName("终检");
+                    step.setPlanQty(new BigDecimal("5"));
+                    step.setFinishedQty(new BigDecimal("5"));
+                    step.setQualifiedQty(new BigDecimal("5"));
+                    step.setDefectQty(BigDecimal.ZERO);
+                    step.setIsInspection(1);
+                    step.setStatus("INSPECTING");
+                    stepMapper.insert(step);
+                    stepIds.add(step.getId());
+
+                    QcInspection ins = new QcInspection();
+                    ins.setInspNo(tag + "-QC");
+                    ins.setInspType("FINAL");
+                    ins.setOrderId(order.getId());
+                    ins.setOrderNo(tag);
+                    ins.setStepId(step.getId());
+                    ins.setProcName("终检");
+                    ins.setSampleQty(1);
+                    ins.setQualifiedQty(0);
+                    ins.setDefectQty(0);
+                    ins.setResult("PENDING");
+                    ins.setInspTime(LocalDateTime.now());
+                    qcInspectionMapper.insert(ins);
+                    inspIds.add(ins.getId());
+
+                    QcInspectionItem item = new QcInspectionItem();
+                    item.setInspectionId(ins.getId());
+                    item.setItemName("外圆直径");
+                    item.setItemType("DIM");
+                    item.setNominalValue(new BigDecimal("45"));
+                    item.setUpperTol(new BigDecimal("0.02"));
+                    item.setLowerTol(new BigDecimal("-0.02"));
+                    item.setMeasureValue(new BigDecimal("45.00"));
+                    item.setResult("PASS");
+                    qcInspectionItemMapper.insert(item);
+                    itemIds.add(item.getId());
+
+                    QcInspection tamper = new QcInspection();
+                    tamper.setId(ins.getId());
+                    tamper.setConclusion("并发改写");
+
+                    ExecutorService pool = Executors.newFixedThreadPool(2);
+                    CountDownLatch ready = new CountDownLatch(2);
+                    CountDownLatch go = new CountDownLatch(1);
+                    CountDownLatch done = new CountDownLatch(2);
+                    List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+                    AtomicInteger genericOk = new AtomicInteger();
+                    pool.submit(() -> {
+                        ready.countDown();
+                        try {
+                            go.await();
+                            if ("save".equals(entrance)) {
+                                qualityController.save(tamper);
+                            } else {
+                                qualityController.update(tamper);
+                            }
+                            genericOk.incrementAndGet();
+                        } catch (BizException be) {
+                            // 判定先落锁完工时，通用保存/更新应被 409 锁定拦截
+                            if (be.getCode() != BizException.CONFLICT) errors.add(be);
+                        } catch (Throwable t) {
+                            errors.add(t);
+                        } finally {
+                            done.countDown();
+                        }
+                    });
+                    pool.submit(() -> {
+                        ready.countDown();
+                        try {
+                            go.await();
+                            qualityController.judge(ins.getId(), null);
+                        } catch (Throwable t) {
+                            errors.add(t);
+                        } finally {
+                            done.countDown();
+                        }
+                    });
+                    assertTrue(ready.await(5, TimeUnit.SECONDS));
+                    go.countDown();
+                    assertTrue(done.await(20, TimeUnit.SECONDS),
+                            entrance + " 第 " + round + " 轮并发保存/判定超时");
+                    pool.shutdownNow();
+                    assertTrue(errors.isEmpty(),
+                            entrance + " 第 " + round + " 轮并发不应出现意外异常：" + errors);
+
+                    ProdOrder o = orderMapper.selectById(order.getId());
+                    assertEquals("FINISHED", o.getStatus(),
+                            entrance + " 第 " + round + " 轮终检 PASS 后工单应完工");
+                    QcInspection finalIns = qcInspectionMapper.selectById(ins.getId());
+                    assertEquals("PASS", finalIns.getResult(),
+                            entrance + " 第 " + round + " 轮工单完工后检验单必须保持 PASS（通用成功次数="
+                                    + genericOk.get() + "）");
+                    assertNotEquals("并发改写", finalIns.getConclusion(),
+                            entrance + " 第 " + round + " 轮判定完工后通用入口不能继续覆盖检验单");
+                }
+            }
+        } finally {
+            for (Long itemId : itemIds) qcInspectionItemMapper.deleteById(itemId);
+            for (Long insId : inspIds) qcInspectionMapper.deleteById(insId);
+            for (Long id : stepIds) stepMapper.deleteById(id);
+            for (Long id : orderIds) orderMapper.deleteById(id);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 检验录入与终检判定并发：不允许出现「工单已 FINISHED，检验项却变成 FAIL」
+    // ------------------------------------------------------------------
+    @Test
+    void concurrentSaveItemAndJudgeNeverLeaveFinishedOrderWithFailItem() throws Exception {
+        List<Long> orderIds = new ArrayList<>();
+        List<Long> stepIds = new ArrayList<>();
+        List<Long> inspIds = new ArrayList<>();
+        List<Long> itemIds = new ArrayList<>();
+        try {
+            for (int round = 0; round < 12; round++) {
+                String tag = "T-CJUDGE-" + System.nanoTime() + "-" + round;
+                ProdOrder order = new ProdOrder();
+                order.setOrderNo(tag);
+                order.setPlanQty(new BigDecimal("5"));
+                order.setFinishedQty(BigDecimal.ZERO);
+                order.setQualifiedQty(BigDecimal.ZERO);
+                order.setDefectQty(BigDecimal.ZERO);
+                order.setStatus("IN_PROGRESS");
+                order.setProductName("检验并发测试");
+                orderMapper.insert(order);
+                orderIds.add(order.getId());
+
+                ProdOrderStep step = new ProdOrderStep();
+                step.setOrderId(order.getId());
+                step.setOrderNo(tag);
+                step.setSeqNo(1);
+                step.setProcName("终检");
+                step.setPlanQty(new BigDecimal("5"));
+                step.setFinishedQty(new BigDecimal("5"));
+                step.setQualifiedQty(new BigDecimal("5"));
+                step.setDefectQty(BigDecimal.ZERO);
+                step.setIsInspection(1);
+                step.setStatus("INSPECTING");
+                stepMapper.insert(step);
+                stepIds.add(step.getId());
+
+                QcInspection ins = new QcInspection();
+                ins.setInspNo(tag + "-QC");
+                ins.setInspType("FINAL");
+                ins.setOrderId(order.getId());
+                ins.setOrderNo(tag);
+                ins.setStepId(step.getId());
+                ins.setProcName("终检");
+                ins.setSampleQty(1);
+                ins.setQualifiedQty(0);
+                ins.setDefectQty(0);
+                ins.setResult("PENDING");
+                ins.setInspTime(LocalDateTime.now());
+                qcInspectionMapper.insert(ins);
+                inspIds.add(ins.getId());
+
+                QcInspectionItem item = new QcInspectionItem();
+                item.setInspectionId(ins.getId());
+                item.setItemName("外圆直径");
+                item.setItemType("DIM");
+                item.setNominalValue(new BigDecimal("45"));
+                item.setUpperTol(new BigDecimal("0.02"));
+                item.setLowerTol(new BigDecimal("-0.02"));
+                item.setMeasureValue(new BigDecimal("45.00"));
+                item.setResult("PASS");
+                qcInspectionItemMapper.insert(item);
+                itemIds.add(item.getId());
+
+                QcInspectionItem failAttempt = new QcInspectionItem();
+                failAttempt.setId(item.getId());
+                failAttempt.setInspectionId(ins.getId());
+                failAttempt.setNominalValue(new BigDecimal("45"));
+                failAttempt.setUpperTol(new BigDecimal("0.02"));
+                failAttempt.setLowerTol(new BigDecimal("-0.02"));
+                failAttempt.setMeasureValue(new BigDecimal("50"));
+                failAttempt.setResult("PASS");
+
+                ExecutorService pool = Executors.newFixedThreadPool(2);
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch go = new CountDownLatch(1);
+                CountDownLatch done = new CountDownLatch(2);
+                List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+                pool.submit(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        qualityController.saveItem(failAttempt);
+                    } catch (BizException be) {
+                        // 判定先落锁并完工时，写入应被 409 锁定拦截
+                        if (be.getCode() != BizException.CONFLICT) errors.add(be);
+                    } catch (Throwable t) {
+                        errors.add(t);
+                    } finally {
+                        done.countDown();
+                    }
+                });
+                pool.submit(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        qualityController.judge(ins.getId(), null);
+                    } catch (Throwable t) {
+                        errors.add(t);
+                    } finally {
+                        done.countDown();
+                    }
+                });
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                go.countDown();
+                assertTrue(done.await(20, TimeUnit.SECONDS), "第 " + round + " 轮并发写入/判定超时");
+                pool.shutdownNow();
+                assertTrue(errors.isEmpty(), "第 " + round + " 轮并发不应出现意外异常：" + errors);
+
+                ProdOrder o = orderMapper.selectById(order.getId());
+                ProdOrderStep st = stepMapper.selectById(step.getId());
+                QcInspection in = qcInspectionMapper.selectById(ins.getId());
+                QcInspectionItem it = qcInspectionItemMapper.selectById(item.getId());
+                // 结果只允许两种一致状态：判定先完成则全部 PASS/FINISHED；
+                // 写入先完成则全部 FAIL/INSPECTING/IN_PROGRESS。绝不允许 FINISHED 与 FAIL 并存。
+                if ("FINISHED".equals(o.getStatus())) {
+                    assertEquals("FINISHED", st.getStatus(), "第 " + round + " 轮工单完工时工序必须同步完工");
+                    assertEquals("PASS", in.getResult(), "第 " + round + " 轮工单完工时检验单必须为 PASS");
+                    assertEquals("PASS", it.getResult(), "第 " + round + " 轮工单完工后检验项不能是 FAIL");
+                } else {
+                    assertEquals("IN_PROGRESS", o.getStatus(), "第 " + round + " 轮工单状态异常");
+                    assertEquals("INSPECTING", st.getStatus(), "第 " + round + " 轮工序应保持在终检中");
+                    assertEquals("FAIL", in.getResult(), "第 " + round + " 轮检验单应判定为 FAIL");
+                    assertEquals("FAIL", it.getResult(), "第 " + round + " 轮检验项应写入 FAIL");
+                }
+            }
+        } finally {
+            for (Long itemId : itemIds) qcInspectionItemMapper.deleteById(itemId);
+            for (Long insId : inspIds) qcInspectionMapper.deleteById(insId);
+            for (Long id : stepIds) stepMapper.deleteById(id);
+            for (Long id : orderIds) orderMapper.deleteById(id);
+        }
     }
 
 }
