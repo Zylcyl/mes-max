@@ -1,6 +1,7 @@
 package com.mesmax.tooling;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.mesmax.common.*;
 import com.mesmax.entity.*;
@@ -201,7 +202,10 @@ public class ToolController extends BaseCrudController<ToolLedger> {
         if (r.doubleValue() >= 100) t.setStatus("待刃磨");
         else if (r.doubleValue() >= 85) t.setStatus("预警");
         else t.setStatus("在库");
-        mapper.updateById(t);
+        // updateById 会跳过 null 字段：机台绑定必须用 UpdateWrapper 显式清空，
+        // 否则数据库仍留着 machine_id，刃磨校验会一直认为刀具装在机台上
+        mapper.update(t, new UpdateWrapper<ToolLedger>().eq("id", t.getId())
+                .set("machine_id", null).set("machine_code", null));
         return R.ok("卸刀完成，当前寿命 " + r + "%（" + t.getStatus() + "）", t);
     }
 
@@ -237,7 +241,8 @@ public class ToolController extends BaseCrudController<ToolLedger> {
         t.setMachineId(null);
         t.setMachineCode(null);
         t.setStatus("在库");
-        mapper.updateById(t);
+        mapper.update(t, new UpdateWrapper<ToolLedger>().eq("id", t.getId())
+                .set("machine_id", null).set("machine_code", null));
         return R.ok("刃磨登记完成，寿命已复位", t);
     }
 

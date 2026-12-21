@@ -3,6 +3,7 @@ package com.mesmax.equipment;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.mesmax.common.BizException;
 import com.mesmax.common.CodeGen;
+import com.mesmax.common.DateTimes;
 import com.mesmax.common.PageResult;
 import com.mesmax.common.R;
 import com.mesmax.common.UserContext;
@@ -160,6 +161,8 @@ public class EquipmentController {
                                                      @RequestParam(defaultValue = "20") long size,
                                                      @RequestParam(required = false) Long machineId,
                                                      @RequestParam(required = false) String result) {
+        page = Math.max(1, page);
+        size = Math.max(1, Math.min(size, 500));
         QueryWrapper<EqCheckRecord> qw = new QueryWrapper<>();
         if (machineId != null) qw.eq("machine_id", machineId);
         if (result != null && !result.isBlank()) qw.eq("result", result);
@@ -211,6 +214,8 @@ public class EquipmentController {
     @GetMapping("/maintPlan/page")
     public R<PageResult<EqMaintPlan>> maintPlans(@RequestParam(defaultValue = "1") long page,
                                                  @RequestParam(defaultValue = "20") long size) {
+        page = Math.max(1, page);
+        size = Math.max(1, Math.min(size, 500));
         var p = maintPlanMapper.selectPage(new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(page, size),
                 new QueryWrapper<EqMaintPlan>().orderByAsc("next_date"));
         return R.ok(PageResult.of(p.getTotal(), p.getCurrent(), p.getSize(), p.getRecords()));
@@ -255,6 +260,8 @@ public class EquipmentController {
     public R<PageResult<EqMaintOrder>> maintOrders(@RequestParam(defaultValue = "1") long page,
                                                    @RequestParam(defaultValue = "20") long size,
                                                    @RequestParam(required = false) String status) {
+        page = Math.max(1, page);
+        size = Math.max(1, Math.min(size, 500));
         QueryWrapper<EqMaintOrder> qw = new QueryWrapper<>();
         if (status != null && !status.isBlank()) qw.eq("status", status);
         qw.orderByDesc("plan_start");
@@ -273,7 +280,7 @@ public class EquipmentController {
         }
         LocalDateTime now = LocalDateTime.now();
         o.setActualStart(body != null && body.get("actualStart") != null
-                ? LocalDateTime.parse(String.valueOf(body.get("actualStart"))) : now.minusHours(4));
+                ? DateTimes.parse(String.valueOf(body.get("actualStart"))) : now.minusHours(4));
         o.setActualEnd(now);
         o.setDownMinutes(BigDecimal.valueOf(Duration.between(o.getActualStart(), now).toMinutes()));
         o.setResult(body != null && body.get("result") != null ? String.valueOf(body.get("result"))
@@ -309,6 +316,8 @@ public class EquipmentController {
                                          @RequestParam(defaultValue = "20") long size,
                                          @RequestParam(required = false) Long machineId,
                                          @RequestParam(required = false) String status) {
+        page = Math.max(1, page);
+        size = Math.max(1, Math.min(size, 500));
         QueryWrapper<EqFault> qw = new QueryWrapper<>();
         if (machineId != null) qw.eq("machine_id", machineId);
         if (status != null && !status.isBlank()) qw.eq("status", status);

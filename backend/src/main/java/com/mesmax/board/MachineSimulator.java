@@ -140,10 +140,22 @@ public class MachineSimulator implements ApplicationRunner {
     }
 
     private void refreshContext() {
+        Map<Long, ProdOrder> orders = new HashMap<>();
+        for (ProdOrder o : orderMapper.selectList(null)) orders.put(o.getId(), o);
+        orderById = orders;
+
         Map<Long, ProdOrderStep> byMachine = new HashMap<>();
+        // 已取消 / 已完工工单不能再占用机台画面：终端取消工单后若仍把旧工序喂给采集器，
+        // 机台卡会一直显示该工单与程序号，直到下一次刷新都不会消失
         List<ProdOrderStep> candidates = stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
-                .in("status", List.of("RUNNING", "INSPECTING", "DISPATCHED"))
-                .isNotNull("machine_id").orderByAsc("plan_start"));
+                        .in("status", List.of("RUNNING", "INSPECTING", "DISPATCHED"))
+                        .isNotNull("machine_id").orderByAsc("plan_start"))
+                .stream()
+                .filter(s -> {
+                    ProdOrder o = orders.get(s.getOrderId());
+                    return o == null || (!"CANCELED".equals(o.getStatus()) && !"FINISHED".equals(o.getStatus()));
+                })
+                .toList();
 
         // 两轮装配：优先「正在加工/检验中」的工序，其次才是已派工未开工的工序；
         // 且优先选择带 NC 程序号的工序 —— 机台卡上显示程序号才有现场意义
@@ -161,9 +173,6 @@ public class MachineSimulator implements ApplicationRunner {
             byMachine.putIfAbsent(s.getMachineId(), s);
         }
         runningByMachine = byMachine;
-        Map<Long, ProdOrder> orders = new HashMap<>();
-        for (ProdOrder o : orderMapper.selectList(null)) orders.put(o.getId(), o);
-        orderById = orders;
         Map<Long, String> wc = new HashMap<>();
         for (MdWorkCenter w : workCenterMapper.selectList(null)) wc.put(w.getId(), w.getWcName());
         workCenterName = wc;
@@ -171,6 +180,25 @@ public class MachineSimulator implements ApplicationRunner {
         Map<Long, MdMachine> machines = new HashMap<>();
         for (MdMachine m : machineMapper.selectList(null)) machines.put(m.getId(), m);
         machineById = machines;
+        // 运行期新增的机台也要纳入实时注册表，否则新机台在看板/终端上永远没有实时态
+        for (MdMachine m : machines.values()) {
+            if (registry.get(m.getId()) != null) continue;
+            LiveState s = new LiveState();
+            s.setMachineId(m.getId());
+            s.setMachineCode(m.getMacCode());
+            s.setMachineName(m.getMacName());
+            s.setCncType(m.getCncType());
+            s.setWorkCenterId(m.getWorkCenterId());
+            s.setWorkCenterName(wc.get(m.getWorkCenterId()));
+            s.setStatus(m.getRunState() == null ? "OFFLINE" : m.getRunState());
+            s.setStatusSince(LocalDateTime.now());
+            s.setStatusReason("采集器纳管新机台");
+            s.setPartCount(0);
+            s.setPlanQty(0);
+            s.setFinishedQty(0);
+            s.setTs(LocalDateTime.now());
+            registry.put(s);
+        }
 
         Map<Long, ToolLedger> tools = new HashMap<>();
         for (ToolLedger t : toolMapper.selectList(new QueryWrapper<ToolLedger>().isNotNull("machine_id"))) {
@@ -330,19 +358,23 @@ public class MachineSimulator implements ApplicationRunner {
             s.setProcName(task.getProcName());
             s.setProgramNo(task.getNcProgramNo());
             s.setPlanQty(task.getPlanQty() == null ? 0 : task.getPlanQty().intValue());
+            s.setFinishedQty(task.getFinishedQty() == null ? 0 : task.getFinishedQty().intValue());
             ProdOrder o = orderById.get(task.getOrderId());
             s.setProductName(o == null ? null : o.getProductName());
         } else {
-            s.setProgramNo(null);
+            // 机台没有在制任务时清掉上一条任务快照，避免看板与机台卡显示过期工单
+            s.setOrderNo(null);
+            s.setProductName(null);
             s.setProcName(null);
+            s.setProgramNo(null);
+            s.setPlanQty(0);
+            s.setFinishedQty(0);
         }
         if (m != null && m.getToolMagazineCapacity() != null && m.getToolMagazineCapacity() > 0) {
             s.setToolNo("T" + String.format("%02d", rnd.nextInt(Math.min(12, m.getToolMagazineCapacity())) + 1));
         }
         if (running && rnd.nextDouble() < 0.12) {
             s.setPartCount(s.getPartCount() == null ? 1 : s.getPartCount() + 1);
-            s.setFinishedQty(task != null && task.getFinishedQty() != null
-                    ? task.getFinishedQty().intValue() : s.getFinishedQty());
         }
         ToolLedger tool = toolByMachine.get(s.getMachineId());
         if (tool != null) {

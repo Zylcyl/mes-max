@@ -53,6 +53,8 @@ public class TraceController {
                                          @RequestParam(defaultValue = "20") long size,
                                          @RequestParam(required = false) String keyword,
                                          @RequestParam(required = false) String orderNo) {
+        page = Math.max(1, page);
+        size = Math.max(1, Math.min(size, 500));
         QueryWrapper<TraceSn> qw = new QueryWrapper<>();
         if (keyword != null && !keyword.isBlank()) {
             qw.and(w -> w.like("sn_code", keyword).or().like("product_code", keyword)
