@@ -14,6 +14,7 @@ import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,17 +43,32 @@ public class AndonController extends BaseCrudController<ProdAndon> {
     /** 未关闭的呼叫（看板用）。 */
     @GetMapping("/open")
     public R<List<ProdAndon>> open() {
-        return R.ok(mapper.selectList(new QueryWrapper<ProdAndon>()
+        List<ProdAndon> list = mapper.selectList(new QueryWrapper<ProdAndon>()
                 .in("status", List.of("待响应", "处理中"))
-                .orderByAsc("level").orderByAsc("call_time")));
+                .orderByAsc("call_time"));
+        // 中文等级不能按 Unicode 排序（会排成 一级、三级、二级），按业务等级排序
+        list.sort(Comparator.comparingInt(a -> levelRank(a.getLevel())));
+        return R.ok(list);
+    }
+
+    private static int levelRank(String level) {
+        if ("一级".equals(level)) return 1;
+        if ("二级".equals(level)) return 2;
+        if ("三级".equals(level)) return 3;
+        return 9;
     }
 
     /** 响应呼叫。 */
     @PostMapping("/respond/{id}")
     public R<ProdAndon> respond(@PathVariable Long id) {
         ProdAndon a = require(id);
-        a.setRespondUser(UserContext.realName());
-        a.setRespondTime(LocalDateTime.now());
+        if ("已关闭".equals(a.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "呼叫 " + a.getAndonNo() + " 已关闭，不能再响应");
+        }
+        if (a.getRespondTime() == null) {
+            a.setRespondUser(UserContext.realName());
+            a.setRespondTime(LocalDateTime.now());
+        }
         a.setStatus("处理中");
         mapper.updateById(a);
         return R.ok("已响应", a);
@@ -62,6 +78,9 @@ public class AndonController extends BaseCrudController<ProdAndon> {
     @PostMapping("/resolve/{id}")
     public R<ProdAndon> resolve(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
         ProdAndon a = require(id);
+        if ("已关闭".equals(a.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "呼叫 " + a.getAndonNo() + " 已关闭，请勿重复关闭");
+        }
         LocalDateTime now = LocalDateTime.now();
         if (a.getRespondTime() == null) {
             a.setRespondTime(now);
@@ -79,6 +98,9 @@ public class AndonController extends BaseCrudController<ProdAndon> {
     @PostMapping("/escalate/{id}")
     public R<ProdAndon> escalate(@PathVariable Long id) {
         ProdAndon a = require(id);
+        if ("已关闭".equals(a.getStatus())) {
+            throw new BizException(BizException.CONFLICT, "呼叫 " + a.getAndonNo() + " 已关闭，不能再升级");
+        }
         a.setLevel(switch (a.getLevel() == null ? "一级" : a.getLevel()) {
             case "一级" -> "二级";
             case "二级" -> "三级";

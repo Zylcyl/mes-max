@@ -78,8 +78,9 @@ public class DispatchController extends BaseCrudController<ProdDispatch> {
                 .like("post", "工").orderByAsc("id"));
         if (operators.isEmpty()) throw new BizException("没有可派工的操作工，请先维护员工主数据");
 
+        // 只批量派「待派工」的工序：已派工（DISPATCHED）的再派一次会插出重复派工单
         QueryWrapper<ProdOrderStep> qw = new QueryWrapper<ProdOrderStep>()
-                .in("status", List.of("PENDING", "DISPATCHED")).orderByAsc("plan_start").last("limit 100");
+                .eq("status", "PENDING").orderByAsc("plan_start").last("limit 100");
         if (wcId != null) qw.eq("wc_id", wcId);
         List<ProdOrderStep> steps = stepMapper.selectList(qw);
 
