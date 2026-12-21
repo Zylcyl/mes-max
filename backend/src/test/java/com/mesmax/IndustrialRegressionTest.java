@@ -8,8 +8,10 @@ import com.mesmax.common.BizException;
 import com.mesmax.common.CodeGen;
 import com.mesmax.common.DateTimes;
 import com.mesmax.common.PermRegistry;
+import com.mesmax.equipment.EquipmentController;
 import com.mesmax.entity.*;
 import com.mesmax.mapper.*;
+import com.mesmax.production.DispatchController;
 import com.mesmax.production.OrderController;
 import com.mesmax.production.ProductionService;
 import com.mesmax.production.ScheduleController;
@@ -87,6 +89,11 @@ class IndustrialRegressionTest {
     @Autowired SystemController systemController;
     @Autowired ToolController toolController;
     @Autowired MachineSimulator machineSimulator;
+    @Autowired EquipmentController equipmentController;
+    @Autowired DispatchController dispatchController;
+    @Autowired EqFaultMapper faultMapper;
+    @Autowired EqMaintPlanMapper maintPlanMapper;
+    @Autowired EqMaintOrderMapper maintOrderMapper;
 
     // ------------------------------------------------------------------
     // P1: 同机开工互斥 / 接单回退 / 报工绕过
@@ -242,7 +249,7 @@ class IndustrialRegressionTest {
         String head = "WO" + day;
         try (Connection conn = DriverManager.getConnection(url, "sa", "");
              Statement st = conn.createStatement()) {
-            st.execute("INSERT INTO prod_order (order_no) VALUES ('" + head + "0001'), ('" + head + "0009')");
+            st.execute("INSERT INTO prod_order (order_no) VALUES ('" + head + "0001'), ('" + head + "0009'), ('" + head + "-CUSTOM')");
         }
         try {
             CodeGen.configure(isolated);
@@ -830,4 +837,482 @@ class IndustrialRegressionTest {
         assertEquals("FINISHED", stepMapper.selectById(step.getId()).getStatus());
         assertEquals("FINISHED", orderMapper.selectById(inspOrder.getId()).getStatus());
     }
+
+    // ------------------------------------------------------------------
+    // 同一工单跨机台并发完工：订单汇总必须被串行化
+    // ------------------------------------------------------------------
+    @Test
+    void concurrentFinishDifferentStepsRollsUpOrder() throws Exception {
+        List<Long> cleanupOrderIds = new ArrayList<>();
+        List<Long> cleanupStepIds = new ArrayList<>();
+        List<Long> cleanupDispatchIds = new ArrayList<>();
+        List<String> cleanupOrderNos = new ArrayList<>();
+        MdMachine m1 = machineMapper.selectById(1L);
+        MdMachine m2 = machineMapper.selectById(2L);
+        String originalRun1 = m1.getRunState();
+        String originalStatus1 = m1.getStatus();
+        String originalRun2 = m2.getRunState();
+        String originalStatus2 = m2.getStatus();
+        try {
+            for (int round = 0; round < 8; round++) {
+                String tag = "T-ROLL-" + System.nanoTime() + "-" + round;
+                ProdOrder order = new ProdOrder();
+                order.setOrderNo(tag);
+                cleanupOrderNos.add(tag);
+                order.setPlanQty(new BigDecimal("5"));
+                order.setFinishedQty(BigDecimal.ZERO);
+                order.setQualifiedQty(BigDecimal.ZERO);
+                order.setDefectQty(BigDecimal.ZERO);
+                order.setStatus("IN_PROGRESS");
+                orderMapper.insert(order);
+                cleanupOrderIds.add(order.getId());
+
+                List<Long> dispatchIds = new ArrayList<>();
+                for (int i = 0; i < 2; i++) {
+                    MdMachine machine = i == 0 ? m1 : m2;
+                    ProdOrderStep step = new ProdOrderStep();
+                    step.setOrderId(order.getId());
+                    step.setOrderNo(tag);
+                    step.setSeqNo(i + 1);
+                    step.setProcName(i == 0 ? "粗车" : "精车");
+                    step.setMachineId(machine.getId());
+                    step.setMachineCode(machine.getMacCode());
+                    step.setPlanQty(new BigDecimal("5"));
+                    step.setFinishedQty(BigDecimal.ZERO);
+                    step.setQualifiedQty(BigDecimal.ZERO);
+                    step.setDefectQty(BigDecimal.ZERO);
+                    step.setRunMinutes(BigDecimal.ZERO);
+                    step.setStopMinutes(BigDecimal.ZERO);
+                    step.setIsInspection(0);
+                    step.setStatus("DISPATCHED");
+                    stepMapper.insert(step);
+                    cleanupStepIds.add(step.getId());
+
+                    ProdDispatch d = new ProdDispatch();
+                    d.setDispatchNo(tag + "-DP-" + i);
+                    d.setOrderId(order.getId());
+                    d.setOrderNo(tag);
+                    d.setStepId(step.getId());
+                    d.setSeqNo(i + 1);
+                    d.setProcName(step.getProcName());
+                    d.setMachineId(machine.getId());
+                    d.setMachineCode(machine.getMacCode());
+                    d.setPlanQty(new BigDecimal("5"));
+                    d.setDispatchTime(LocalDateTime.now());
+                    d.setStatus("DISPATCHED");
+                    dispatchMapper.insert(d);
+                    cleanupDispatchIds.add(d.getId());
+                    dispatchIds.add(d.getId());
+                }
+
+                ExecutorService pool = Executors.newFixedThreadPool(2);
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch go = new CountDownLatch(1);
+                CountDownLatch done = new CountDownLatch(2);
+                List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+                for (Long dispatchId : dispatchIds) {
+                    pool.submit(() -> {
+                        ready.countDown();
+                        try {
+                            go.await();
+                            productionService.reportWork(new ProductionService.ReportRequest(
+                                    dispatchId, new BigDecimal("5"), BigDecimal.ZERO, 5.0, 0.0,
+                                    null, null, null, null, null, null, null, null, null), false);
+                        } catch (Throwable t) {
+                            errors.add(t);
+                        } finally {
+                            done.countDown();
+                        }
+                    });
+                }
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                go.countDown();
+                assertTrue(done.await(20, TimeUnit.SECONDS));
+                pool.shutdownNow();
+                assertTrue(errors.isEmpty(), "并发报工不应失败：" + errors);
+
+                List<ProdOrderStep> steps = stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
+                        .eq("order_id", order.getId()));
+                assertTrue(steps.stream().allMatch(x -> "FINISHED".equals(x.getStatus())),
+                        "第 " + round + " 轮两道工序都应完工：" + steps.stream().map(ProdOrderStep::getStatus).toList());
+                ProdOrder reloaded = orderMapper.selectById(order.getId());
+                assertEquals("FINISHED", reloaded.getStatus(), "第 " + round + " 轮工单应汇总为已完工");
+                assertEquals(0, reloaded.getFinishedQty().compareTo(new BigDecimal("5")),
+                        "第 " + round + " 轮工单完工量应为末道工序数量");
+            }
+        } finally {
+            for (Long id : cleanupDispatchIds) reportMapper.delete(new QueryWrapper<ProdTaskReport>().eq("dispatch_id", id));
+            if (!cleanupOrderNos.isEmpty()) {
+                statusLogMapper.delete(new QueryWrapper<ProdMachineStatusLog>().in("order_no", cleanupOrderNos));
+            }
+            for (Long id : cleanupDispatchIds) dispatchMapper.deleteById(id);
+            for (Long id : cleanupStepIds) stepMapper.deleteById(id);
+            for (Long id : cleanupOrderIds) orderMapper.deleteById(id);
+            MdMachine r1 = machineMapper.selectById(m1.getId());
+            if (r1 != null) { r1.setRunState(originalRun1); r1.setStatus(originalStatus1); machineMapper.updateById(r1); }
+            MdMachine r2 = machineMapper.selectById(m2.getId());
+            if (r2 != null) { r2.setRunState(originalRun2); r2.setStatus(originalStatus2); machineMapper.updateById(r2); }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 首件 PASS 不能跳过终检；提前完工终检通过后必须可继续补报
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void firstPassCannotSkipFinalInspectionAndEarlyFinishCanResume() {
+        MdMachine machine = machineMapper.selectById(1L);
+        MdRouting routing = routingMapper.selectById(1L);
+
+        // --- 场景 1：终检单待判定时，另一张首件单 PASS 不能放行工序 ---
+        String tag1 = "T-FIRST-" + System.nanoTime();
+        ProdOrder order1 = new ProdOrder();
+        order1.setOrderNo(tag1);
+        order1.setPlanQty(new BigDecimal("5"));
+        order1.setFinishedQty(BigDecimal.ZERO);
+        order1.setQualifiedQty(BigDecimal.ZERO);
+        order1.setDefectQty(BigDecimal.ZERO);
+        order1.setStatus("IN_PROGRESS");
+        order1.setProductName("首件跳过终检测试");
+        orderMapper.insert(order1);
+        ProdOrderStep step1 = newInspectionStep(order1, machine, "DISPATCHED");
+        ProdDispatch d1 = newDispatch(order1, step1, machine, tag1 + "-DP");
+        productionService.startWork(d1.getId(), null);
+        productionService.reportWork(new ProductionService.ReportRequest(
+                d1.getId(), new BigDecimal("5"), BigDecimal.ZERO, 5.0, 0.0,
+                null, null, null, null, null, null, null, null, null), false);
+        QcInspection finalIns1 = latestFinalInspection(step1.getId());
+        assertNotNull(finalIns1);
+        QcInspection firstIns = qualityController.firstArticle(step1.getId(), null).getData();
+        fillAndPassItems(firstIns.getId());
+        qualityController.judge(firstIns.getId(), null);
+
+        assertEquals("INSPECTING", stepMapper.selectById(step1.getId()).getStatus(),
+                "首件 PASS 不能替代终检放行工序");
+        assertEquals("PENDING", qcInspectionMapper.selectById(finalIns1.getId()).getResult());
+        assertEquals("IN_PROGRESS", orderMapper.selectById(order1.getId()).getStatus());
+
+        fillAndPassItems(finalIns1.getId());
+        qualityController.judge(finalIns1.getId(), null);
+        assertEquals("FINISHED", stepMapper.selectById(step1.getId()).getStatus());
+        assertEquals("FINISHED", orderMapper.selectById(order1.getId()).getStatus());
+
+        // --- 场景 2：计划 5 件只报 2 件点完工，终检 PASS 后应回到 RUNNING 且派工单重开，可继续补报 ---
+        String tag2 = "T-EARLY-" + System.nanoTime();
+        ProdOrder order2 = new ProdOrder();
+        order2.setOrderNo(tag2);
+        order2.setPlanQty(new BigDecimal("5"));
+        order2.setFinishedQty(BigDecimal.ZERO);
+        order2.setQualifiedQty(BigDecimal.ZERO);
+        order2.setDefectQty(BigDecimal.ZERO);
+        order2.setStatus("IN_PROGRESS");
+        order2.setProductName("提前完工补报测试");
+        orderMapper.insert(order2);
+        ProdOrderStep step2 = newInspectionStep(order2, machine, "DISPATCHED");
+        ProdDispatch d2 = newDispatch(order2, step2, machine, tag2 + "-DP");
+        productionService.startWork(d2.getId(), null);
+        productionService.reportWork(new ProductionService.ReportRequest(
+                d2.getId(), new BigDecimal("2"), BigDecimal.ZERO, 5.0, 0.0,
+                null, null, null, null, null, null, null, null, null), true);
+        assertEquals("INSPECTING", stepMapper.selectById(step2.getId()).getStatus());
+        assertEquals("FINISHED", dispatchMapper.selectById(d2.getId()).getStatus());
+        QcInspection finalIns2 = latestFinalInspection(step2.getId());
+        assertNotNull(finalIns2);
+        fillAndPassItems(finalIns2.getId());
+        qualityController.judge(finalIns2.getId(), null);
+
+        assertEquals("RUNNING", stepMapper.selectById(step2.getId()).getStatus(),
+                "未报满的检验工序终检合格后应回到 RUNNING");
+        assertEquals("RECEIVED", dispatchMapper.selectById(d2.getId()).getStatus(),
+                "派工单必须重开为 RECEIVED，否则补报会被 409 拦截");
+
+        productionService.reportWork(new ProductionService.ReportRequest(
+                d2.getId(), new BigDecimal("3"), BigDecimal.ZERO, 5.0, 0.0,
+                null, null, null, null, null, null, null, null, null), false);
+        assertEquals("INSPECTING", stepMapper.selectById(step2.getId()).getStatus());
+        assertEquals(0, stepMapper.selectById(step2.getId()).getFinishedQty().compareTo(new BigDecimal("5")));
+        QcInspection finalIns2b = latestFinalInspection(step2.getId());
+        assertNotNull(finalIns2b);
+        assertNotEquals(finalIns2.getId(), finalIns2b.getId());
+        fillAndPassItems(finalIns2b.getId());
+        qualityController.judge(finalIns2b.getId(), null);
+        assertEquals("FINISHED", stepMapper.selectById(step2.getId()).getStatus());
+        assertEquals("FINISHED", orderMapper.selectById(order2.getId()).getStatus());
+    }
+
+    private ProdOrderStep newInspectionStep(ProdOrder order, MdMachine machine, String status) {
+        ProdOrderStep step = new ProdOrderStep();
+        step.setOrderId(order.getId());
+        step.setOrderNo(order.getOrderNo());
+        step.setSeqNo(1);
+        step.setProcName("终检");
+        step.setMachineId(machine.getId());
+        step.setMachineCode(machine.getMacCode());
+        step.setPlanQty(order.getPlanQty());
+        step.setFinishedQty(BigDecimal.ZERO);
+        step.setQualifiedQty(BigDecimal.ZERO);
+        step.setDefectQty(BigDecimal.ZERO);
+        step.setRunMinutes(BigDecimal.ZERO);
+        step.setStopMinutes(BigDecimal.ZERO);
+        step.setIsInspection(1);
+        step.setStatus(status);
+        stepMapper.insert(step);
+        return step;
+    }
+
+    private ProdDispatch newDispatch(ProdOrder order, ProdOrderStep step, MdMachine machine, String no) {
+        ProdDispatch d = new ProdDispatch();
+        d.setDispatchNo(no);
+        d.setOrderId(order.getId());
+        d.setOrderNo(order.getOrderNo());
+        d.setStepId(step.getId());
+        d.setSeqNo(step.getSeqNo());
+        d.setProcName(step.getProcName());
+        d.setMachineId(machine.getId());
+        d.setMachineCode(machine.getMacCode());
+        d.setPlanQty(step.getPlanQty());
+        d.setDispatchTime(LocalDateTime.now());
+        d.setStatus("DISPATCHED");
+        dispatchMapper.insert(d);
+        return d;
+    }
+
+    private QcInspection latestFinalInspection(Long stepId) {
+        return qcInspectionMapper.selectOne(new QueryWrapper<QcInspection>()
+                .eq("step_id", stepId).eq("insp_type", "FINAL").orderByDesc("id").last("limit 1"));
+    }
+
+    private void fillAndPassItems(Long inspectionId) {
+        List<QcInspectionItem> items = qcInspectionItemMapper.selectList(new QueryWrapper<QcInspectionItem>()
+                .eq("inspection_id", inspectionId));
+        assertFalse(items.isEmpty());
+        for (QcInspectionItem it : items) {
+            it.setMeasureValue(it.getNominalValue());
+            qualityController.saveItem(it);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 下达接口必须遵守工单状态机
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void releaseRejectsCanceledAndHoldOrders() {
+        MdRouting routing = routingMapper.selectById(1L);
+        ProdOrder canceled = new ProdOrder();
+        canceled.setOrderNo("T-REL-C-" + System.nanoTime());
+        canceled.setProductMatId(routing.getProductMatId());
+        canceled.setRoutingId(routing.getId());
+        canceled.setPlanQty(BigDecimal.ONE);
+        canceled.setStatus("CANCELED");
+        orderMapper.insert(canceled);
+        assertThrows(BizException.class, () -> productionService.releaseOrder(canceled.getId()));
+        assertEquals("CANCELED", orderMapper.selectById(canceled.getId()).getStatus());
+        assertEquals(0L, stepMapper.selectCount(new QueryWrapper<ProdOrderStep>().eq("order_id", canceled.getId())));
+
+        ProdOrder hold = new ProdOrder();
+        hold.setOrderNo("T-REL-H-" + System.nanoTime());
+        hold.setProductMatId(routing.getProductMatId());
+        hold.setRoutingId(routing.getId());
+        hold.setPlanQty(BigDecimal.ONE);
+        hold.setStatus("HOLD");
+        orderMapper.insert(hold);
+        assertThrows(BizException.class, () -> productionService.releaseOrder(hold.getId()));
+        assertEquals("HOLD", orderMapper.selectById(hold.getId()).getStatus());
+        assertEquals(0L, stepMapper.selectCount(new QueryWrapper<ProdOrderStep>().eq("order_id", hold.getId())));
+    }
+
+    // ------------------------------------------------------------------
+    // 批量派工不能被已有 100 条已派工任务堵住
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void batchDispatchIsNotBlockedByAlreadyDispatchedSteps() {
+        MdRouting routing = routingMapper.selectById(1L);
+        ProdOrder order = new ProdOrder();
+        order.setOrderNo("T-BATCH-" + System.nanoTime());
+        order.setProductMatId(routing.getProductMatId());
+        order.setRoutingId(routing.getId());
+        order.setPlanQty(BigDecimal.ONE);
+        order.setStatus("PENDING");
+        orderMapper.insert(order);
+
+        LocalDateTime base = LocalDateTime.now().minusDays(1);
+        for (int i = 0; i < 100; i++) {
+            ProdOrderStep s = new ProdOrderStep();
+            s.setOrderId(order.getId());
+            s.setOrderNo(order.getOrderNo());
+            s.setSeqNo(i + 1);
+            s.setProcName("已派工序" + i);
+            s.setPlanQty(BigDecimal.ONE);
+            s.setPlanStart(base.plusSeconds(i));
+            s.setStatus("DISPATCHED");
+            stepMapper.insert(s);
+            ProdDispatch d = new ProdDispatch();
+            d.setDispatchNo(order.getOrderNo() + "-OLD-" + i);
+            d.setOrderId(order.getId());
+            d.setOrderNo(order.getOrderNo());
+            d.setStepId(s.getId());
+            d.setProcName(s.getProcName());
+            d.setPlanQty(BigDecimal.ONE);
+            d.setStatus("DISPATCHED");
+            dispatchMapper.insert(d);
+        }
+        ProdOrderStep fresh = new ProdOrderStep();
+        fresh.setOrderId(order.getId());
+        fresh.setOrderNo(order.getOrderNo());
+        fresh.setSeqNo(101);
+        fresh.setProcName("新待派工序");
+        fresh.setPlanQty(BigDecimal.ONE);
+        fresh.setPlanStart(LocalDateTime.now().plusHours(2));
+        fresh.setStatus("PENDING");
+        stepMapper.insert(fresh);
+
+        Map<String, Object> res = dispatchController.batch(new HashMap<>()).getData();
+        assertEquals(1, ((Number) res.get("total")).intValue(), "批量派工应找到新的待派工序");
+        assertEquals(1, ((Number) res.get("dispatched")).intValue());
+        assertEquals("DISPATCHED", stepMapper.selectById(fresh.getId()).getStatus());
+        Long dispatchCount = dispatchMapper.selectCount(new QueryWrapper<ProdDispatch>()
+                .eq("step_id", fresh.getId()));
+        assertEquals(1L, dispatchCount);
+    }
+
+    // ------------------------------------------------------------------
+    // 设备侧并发：同一故障只关闭一次，同一计划只生成一张保养工单
+    // ------------------------------------------------------------------
+    @Test
+    void equipmentConcurrentCloseAndGenerateAreIdempotent() throws Exception {
+        MdMachine machine = machineMapper.selectById(1L);
+        String tag = String.valueOf(System.nanoTime());
+        EqMaintPlan plan = new EqMaintPlan();
+        plan.setPlanCode("T-MP-" + tag);
+        plan.setPlanName("并发保养计划");
+        plan.setMachineId(machine.getId());
+        plan.setMachineCode(machine.getMacCode());
+        plan.setMaintType("定期保养");
+        plan.setPeriodType("月");
+        plan.setPeriodValue(1);
+        plan.setNextDate(LocalDate.now());
+        plan.setPrincipal("测试");
+        plan.setContent("测试");
+        plan.setStatus("正常");
+        maintPlanMapper.insert(plan);
+
+        EqFault fault = new EqFault();
+        fault.setFaultNo("T-FT-" + tag);
+        fault.setMachineId(machine.getId());
+        fault.setMachineCode(machine.getMacCode());
+        fault.setFaultType("机械");
+        fault.setFaultDesc("并发关闭测试故障");
+        fault.setReportTime(LocalDateTime.now().minusHours(1));
+        fault.setStatus("待维修");
+        faultMapper.insert(fault);
+
+        try {
+            ExecutorService pool = Executors.newFixedThreadPool(4);
+            CountDownLatch ready = new CountDownLatch(4);
+            CountDownLatch go = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(4);
+            AtomicInteger planOk = new AtomicInteger();
+            AtomicInteger planConflict = new AtomicInteger();
+            AtomicInteger faultOk = new AtomicInteger();
+            AtomicInteger faultConflict = new AtomicInteger();
+            for (int i = 0; i < 4; i++) {
+                pool.submit(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        try {
+                            equipmentController.generateMaintOrder(plan.getId());
+                            planOk.incrementAndGet();
+                        } catch (BizException e) {
+                            planConflict.incrementAndGet();
+                        }
+                        try {
+                            equipmentController.closeFault(fault.getId(), new HashMap<>());
+                            faultOk.incrementAndGet();
+                        } catch (BizException e) {
+                            faultConflict.incrementAndGet();
+                        }
+                    } catch (Exception ignored) {
+                        // 线程等待异常
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            go.countDown();
+            assertTrue(done.await(20, TimeUnit.SECONDS));
+            pool.shutdownNow();
+
+            assertEquals(1, planOk.get(), "同一计划并发生成只能成功一次");
+            assertEquals(3, planConflict.get());
+            assertEquals(1, faultOk.get(), "同一故障并发关闭只能成功一次");
+            assertEquals(3, faultConflict.get());
+            Long maintCount = maintOrderMapper.selectCount(new QueryWrapper<EqMaintOrder>()
+                    .eq("plan_id", plan.getId()));
+            assertEquals(1L, maintCount);
+            Long stopCount = stopMapper.selectCount(new QueryWrapper<ProdStopRecord>()
+                    .like("remark", fault.getFaultNo()));
+            assertEquals(1L, stopCount, "一次故障关闭只应生成一条停机记录");
+        } finally {
+            stopMapper.delete(new QueryWrapper<ProdStopRecord>().like("remark", fault.getFaultNo()));
+            maintOrderMapper.delete(new QueryWrapper<EqMaintOrder>().eq("plan_id", plan.getId()));
+            faultMapper.deleteById(fault.getId());
+            maintPlanMapper.deleteById(plan.getId());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 种子路线 1 从下达到终检的完整流程（含自动排产全部分配机台）
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void seedRoutingFullFlowSchedulesEveryStepAndFinishesAtFinalInspection() {
+        MdRouting routing = routingMapper.selectById(1L);
+        ProdOrder order = new ProdOrder();
+        order.setProductMatId(routing.getProductMatId());
+        order.setRoutingId(1L);
+        order.setPlanQty(new BigDecimal("5"));
+        order.setPlanStart(LocalDateTime.now().plusHours(1));
+        order.setPlanEnd(LocalDateTime.now().plusDays(3));
+        order.setPriority("中");
+        ProdOrder saved = orderController.save(order).getData();
+        productionService.releaseOrder(saved.getId());
+        List<ProdOrderStep> steps = stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
+                .eq("order_id", saved.getId()).orderByAsc("seq_no"));
+        assertEquals(7, steps.size());
+
+        Map<String, Object> scheduled = productionService.autoSchedule(
+                LocalDateTime.now().plusMinutes(30), List.of(saved.getId()));
+        assertEquals(7, ((Number) scheduled.get("scheduled")).intValue(), "路线 1 全部 7 道工序都应排产成功");
+        assertEquals(0, ((Number) scheduled.get("unassigned")).intValue(), "不应有工序因缺机台而未分配");
+        steps = stepMapper.selectList(new QueryWrapper<ProdOrderStep>()
+                .eq("order_id", saved.getId()).orderByAsc("seq_no"));
+        assertTrue(steps.stream().allMatch(s -> s.getMachineId() != null), "每道工序（含去毛刺与终检）都要有机台");
+
+        for (ProdOrderStep step : steps) {
+            ProdDispatch d = productionService.createDispatch(step.getId(), step.getMachineId(),
+                    null, null, step.getPlanQty());
+            productionService.startWork(d.getId(), step.getNcProgramNo());
+            productionService.reportWork(new ProductionService.ReportRequest(
+                    d.getId(), step.getPlanQty(), BigDecimal.ZERO, 5.0, 0.0,
+                    null, null, null, null, null, null, null, null, null), false);
+            ProdOrderStep current = stepMapper.selectById(step.getId());
+            if (Integer.valueOf(1).equals(step.getIsInspection())) {
+                assertEquals("INSPECTING", current.getStatus());
+                QcInspection ins = latestFinalInspection(step.getId());
+                assertNotNull(ins, "终检工序报满后必须自动生成终检单");
+                fillAndPassItems(ins.getId());
+                qualityController.judge(ins.getId(), null);
+                current = stepMapper.selectById(step.getId());
+            }
+            assertEquals("FINISHED", current.getStatus(), "工序 " + step.getProcName() + " 应完工");
+        }
+        ProdOrder done = orderMapper.selectById(saved.getId());
+        assertEquals("FINISHED", done.getStatus());
+        assertEquals(0, done.getFinishedQty().compareTo(new BigDecimal("5")));
+    }
+
 }
