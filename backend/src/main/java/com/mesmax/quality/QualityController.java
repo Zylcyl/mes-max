@@ -1,6 +1,7 @@
 package com.mesmax.quality;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.mesmax.common.BaseCrudController;
 import com.mesmax.common.BizException;
@@ -19,7 +20,6 @@ import com.mesmax.production.ProductionService;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
-import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -89,12 +89,28 @@ public class QualityController extends BaseCrudController<QcInspection> {
         if (item.getMeasureValue() != null && item.getNominalValue() != null) {
             double v = item.getMeasureValue().doubleValue();
             double nominal = item.getNominalValue().doubleValue();
-            double up = nominal + (item.getUpperTol() == null ? 0 : item.getUpperTol().doubleValue());
-            double low = nominal + (item.getLowerTol() == null ? 0 : item.getLowerTol().doubleValue());
+            // 公差按「偏差量」处理，上下偏差统一取绝对值：无论录入 +0.02 还是 -0.02 都能得到正确区间
+            double upper = item.getUpperTol() == null ? 0 : Math.abs(item.getUpperTol().doubleValue());
+            double lower = item.getLowerTol() == null ? 0 : Math.abs(item.getLowerTol().doubleValue());
+            double up = nominal + upper;
+            double low = nominal - lower;
             item.setResult(v <= up && v >= low ? "PASS" : "FAIL");
+        } else {
+            // 没有实测值就是待判定：即使客户端带了 PASS/FAIL 也不能采信
+            item.setResult("PENDING");
         }
-        if (item.getId() == null) itemMapper.insert(item);
-        else itemMapper.updateById(item);
+        if (item.getId() == null) {
+            itemMapper.insert(item);
+        } else {
+            itemMapper.updateById(item);
+            if (item.getMeasureValue() == null) {
+                // updateById 默认跳过 null 字段：必须显式把旧的实测值清空，否则数据库仍保留上次的读数
+                itemMapper.update(null, new UpdateWrapper<QcInspectionItem>()
+                        .eq("id", item.getId())
+                        .set("measure_value", null)
+                        .set("result", "PENDING"));
+            }
+        }
         return R.ok("已保存", item);
     }
 
@@ -131,29 +147,10 @@ public class QualityController extends BaseCrudController<QcInspection> {
         ins.setConclusion("首件检验进行中");
         mapper.insert(ins);
 
-        for (String[] def : DEFAULT_ITEMS) {
-            QcInspectionItem it = new QcInspectionItem();
-            it.setInspectionId(ins.getId());
-            it.setItemName(def[0]);
-            it.setItemType(def[1]);
-            it.setNominalValue(new BigDecimal(def[2]));
-            it.setUpperTol(new BigDecimal(def[3]));
-            it.setLowerTol(new BigDecimal(def[3]).negate());
-            it.setUnit(def[4]);
-            it.setGaugeUsed(def[5]);
-            // 尚未录入实测值，不能预设为合格（否则不测量直接提交判定也会全部 PASS）
-            it.setResult("PENDING");
-            itemMapper.insert(it);
-        }
+        // 尚未录入实测值，不能预设为合格（否则不测量直接提交判定也会全部 PASS）
+        QcInspectionTemplates.insertDefaultItems(itemMapper, ins.getId());
         return R.ok("首件检验单已创建（机床：" + (machine == null ? "未分配" : machine.getMacName()) + "）", ins);
     }
-
-    private static final String[][] DEFAULT_ITEMS = {
-            {"外圆直径", "DIM", "45.0000", "0.0250", "mm", "数显千分尺 0-25"},
-            {"总长", "DIM", "120.0000", "0.1000", "mm", "游标卡尺 0-150"},
-            {"端面跳动", "GEO", "0.0000", "0.0200", "mm", "三坐标测量机"},
-            {"表面粗糙度 Ra", "SURFACE", "1.6000", "0.4000", "μm", "粗糙度仪"},
-    };
 
     /** 提交判定：根据检验项结果汇总检验单结论。 */
     @PostMapping("/judge/{id}")
@@ -164,9 +161,11 @@ public class QualityController extends BaseCrudController<QcInspection> {
         List<QcInspectionItem> items = itemMapper.selectList(new QueryWrapper<QcInspectionItem>()
                 .eq("inspection_id", id));
         if (items.isEmpty()) throw new BizException("该检验单还没有检验项，无法判定");
+        long noMeasure = items.stream().filter(i -> i.getMeasureValue() == null).count();
+        if (noMeasure > 0) throw new BizException("还有 " + noMeasure + " 项检验项未录入实测值，无法判定");
         long pending = items.stream()
                 .filter(i -> !"PASS".equals(i.getResult()) && !"FAIL".equals(i.getResult())).count();
-        if (pending > 0) throw new BizException("还有 " + pending + " 项检验项未录入实测值，无法判定");
+        if (pending > 0) throw new BizException("还有 " + pending + " 项检验项结果无效（既非 PASS 也非 FAIL），无法判定");
         long fail = items.stream().filter(i -> "FAIL".equals(i.getResult())).count();
         ins.setResult(fail == 0 ? "PASS" : "FAIL");
         ins.setDefectQty((int) fail);
