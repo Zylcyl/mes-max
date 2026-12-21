@@ -233,7 +233,9 @@ public class EquipmentController {
     @PostMapping("/maintPlan/generate/{id}")
     @Transactional
     public R<EqMaintOrder> generateMaintOrder(@PathVariable Long id) {
-        EqMaintPlan plan = maintPlanMapper.selectById(id);
+        // 锁计划行，避免同一计划并发生成多张待执行工单
+        EqMaintPlan plan = maintPlanMapper.selectOne(new QueryWrapper<EqMaintPlan>()
+                .eq("id", id).last("FOR UPDATE"));
         if (plan == null) throw new BizException("保养计划不存在");
         Long openOrders = maintOrderMapper.selectCount(new QueryWrapper<EqMaintOrder>()
                 .eq("plan_id", plan.getId()).eq("status", "待执行"));
@@ -273,7 +275,8 @@ public class EquipmentController {
     @PostMapping("/maintOrder/finish/{id}")
     @Transactional
     public R<EqMaintOrder> finishMaintOrder(@PathVariable Long id, @RequestBody(required = false) Map<String, Object> body) {
-        EqMaintOrder o = maintOrderMapper.selectById(id);
+        EqMaintOrder o = maintOrderMapper.selectOne(new QueryWrapper<EqMaintOrder>()
+                .eq("id", id).last("FOR UPDATE"));
         if (o == null) throw new BizException("保养工单不存在");
         if ("已完成".equals(o.getStatus())) {
             throw new BizException(BizException.CONFLICT, "保养工单 " + o.getMaintNo() + " 已完成，请勿重复操作");
@@ -339,8 +342,9 @@ public class EquipmentController {
 
     /** 响应故障（开始维修）。 */
     @PostMapping("/fault/respond/{id}")
+    @Transactional
     public R<EqFault> respondFault(@PathVariable Long id) {
-        EqFault f = require(id);
+        EqFault f = requireForUpdate(id);
         if ("已修复".equals(f.getStatus())) {
             throw new BizException(BizException.CONFLICT, "故障单 " + f.getFaultNo() + " 已修复关闭，不能再响应");
         }
@@ -355,7 +359,8 @@ public class EquipmentController {
     @PostMapping("/fault/close/{id}")
     @Transactional
     public R<EqFault> closeFault(@PathVariable Long id, @RequestBody Map<String, Object> body) {
-        EqFault f = require(id);
+        // 锁故障单行：并发关闭只允许一次成功，避免重复写停机记录
+        EqFault f = requireForUpdate(id);
         if ("已修复".equals(f.getStatus())) {
             throw new BizException(BizException.CONFLICT, "故障单 " + f.getFaultNo() + " 已修复关闭，请勿重复关闭");
         }
@@ -389,6 +394,13 @@ public class EquipmentController {
 
     private EqFault require(Long id) {
         EqFault f = faultMapper.selectById(id);
+        if (f == null) throw new BizException("故障单不存在");
+        return f;
+    }
+
+    private EqFault requireForUpdate(Long id) {
+        EqFault f = faultMapper.selectOne(new QueryWrapper<EqFault>()
+                .eq("id", id).last("FOR UPDATE"));
         if (f == null) throw new BizException("故障单不存在");
         return f;
     }
