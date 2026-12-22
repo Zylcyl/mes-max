@@ -21,6 +21,7 @@ const props = defineProps({
 const emit = defineEmits(['bar-click', 'bar-dblclick']);
 
 const scrollEl = ref(null);
+const laneList = ref(null);
 
 const startMs = computed(() => new Date(props.from.replace(' ', 'T')).getTime());
 const endMs = computed(() => new Date(props.to.replace(' ', 'T')).getTime());
@@ -108,17 +109,19 @@ function progress(task) {
   <div class="gantt">
     <div class="gantt__lanes">
       <div class="gantt__lane-head">机台 / 工作中心</div>
-      <div v-for="lane in lanes" :key="lane.key" class="gantt__lane" :style="{ height: `${rowHeight}px` }">
-        <i class="ind-led" :class="`ind-led--${lane.status ? statusTone('machine', lane.status) : 'offline'}`" />
-        <div class="gantt__lane-text">
-          <b class="mono">{{ lane.title }}</b>
-          <span class="mute ellipsis">{{ lane.subtitle }}</span>
+      <div ref="laneList" class="gantt__lane-list">
+        <div v-for="lane in lanes" :key="lane.key" class="gantt__lane" :style="{ height: `${rowHeight}px` }" :title="lane.subtitle">
+          <i class="ind-led" :class="`ind-led--${lane.status ? statusTone('machine', lane.status) : 'offline'}`" />
+          <div class="gantt__lane-text">
+            <b class="mono">{{ lane.title }}</b>
+            <span class="mute ellipsis">{{ lane.subtitle }}</span>
+          </div>
+          <span class="gantt__lane-count mono">{{ lane.tasks.length }}</span>
         </div>
-        <span class="gantt__lane-count mono">{{ lane.tasks.length }}</span>
       </div>
     </div>
 
-    <div ref="scrollEl" class="gantt__scroll">
+    <div ref="scrollEl" class="gantt__scroll" tabindex="0" aria-label="排产时间轴" @scroll="laneList.scrollTop = $event.currentTarget.scrollTop">
       <div class="gantt__canvas" :style="{ width: `${totalWidth}px` }">
         <div class="gantt__axis">
           <div
@@ -177,7 +180,7 @@ function progress(task) {
 }
 
 .gantt__lanes {
-  width: 190px;
+  width: clamp(90px, 24%, 190px);
   flex: none;
   border-right: 1px solid var(--line-strong);
   background: var(--bg-panel-2);
@@ -198,6 +201,7 @@ function progress(task) {
   background: var(--table-head-bg);
   flex: none;
 }
+.gantt__lane-list { flex: 1; overflow: hidden; padding-bottom: 9px; }
 
 .gantt__lane {
   display: flex;
@@ -219,7 +223,7 @@ function progress(task) {
 .gantt__lane-text span { font-size: 10px; }
 .gantt__lane-count { margin-left: auto; color: var(--text-mute); font-size: 11px; }
 
-.gantt__scroll { overflow: auto; flex: 1; }
+.gantt__scroll { overflow: auto; flex: 1; min-width: 0; }
 .gantt__canvas { position: relative; min-height: 100%; }
 
 .gantt__axis {

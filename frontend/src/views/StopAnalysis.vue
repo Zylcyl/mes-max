@@ -189,7 +189,5 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .link { background: none; border: none; padding: 0; color: var(--c-primary); cursor: pointer; font-size: 12px; }
 </style>

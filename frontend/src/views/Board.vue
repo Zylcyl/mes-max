@@ -312,7 +312,7 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 12px;
   grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr) minmax(0, 1.05fr);
-  grid-template-rows: 64px minmax(0, 1.08fr) minmax(0, 0.92fr);
+  grid-template-rows: auto minmax(290px, 1.08fr) minmax(260px, 0.92fr);
   grid-template-areas:
     'kpi kpi kpi'
     'matrix oee andon'
@@ -331,7 +331,7 @@ onBeforeUnmount(() => {
 .board__output { grid-area: output; }
 .board__stop { grid-area: stop; }
 
-.status-legend { display: flex; gap: 12px; }
+.status-legend { display: flex; flex-wrap: wrap; gap: 5px 10px; }
 .status-legend__item { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-dim); }
 
 .matrix-grid {
@@ -401,6 +401,9 @@ onBeforeUnmount(() => {
 }
 .focus-card {
   width: 560px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
   border: 1px solid var(--line-strong);
   background: linear-gradient(180deg, var(--bg-panel-2), var(--bg-panel));
   padding: 14px 16px 16px;
@@ -422,6 +425,7 @@ onBeforeUnmount(() => {
  */
 @media (max-width: 1560px) {
   .board {
+    height: auto;
     grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
     grid-template-rows: auto minmax(320px, 1.1fr) minmax(260px, 0.9fr) minmax(260px, 0.9fr);
     grid-template-areas:
@@ -429,7 +433,6 @@ onBeforeUnmount(() => {
       'matrix oee'
       'matrix andon'
       'output stop';
-    overflow: auto;
   }
   .board__kpi { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .matrix-grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
@@ -439,13 +442,16 @@ onBeforeUnmount(() => {
   .board {
     display: flex;
     flex-direction: column;
-    height: auto;
-    overflow: auto;
   }
   .board > * { min-height: 0; }
   .board__kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .board__matrix { min-height: 460px; }
   .board__output, .board__stop, .board__andon { min-height: 300px; }
   .oee { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 520px) {
+  .matrix-grid { grid-template-columns: 1fr; }
+  .focus-grid { grid-template-columns: 1fr; }
 }
 </style>

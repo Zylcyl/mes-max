@@ -4,14 +4,13 @@
  * 与办公电脑上的控制台是两种完全不同的使用场景，因此刻意分开。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { RouterView, useRoute, useRouter } from 'vue-router';
+import { RouterView, useRouter } from 'vue-router';
 import IndLed from '@/components/ind/IndLed.vue';
 import IndIcon from '@/components/ind/IndIcon.vue';
 import { useAuth } from '@/stores/auth';
 import { useTheme } from '@/stores/theme';
 import { api } from '@/api';
 
-const route = useRoute();
 const router = useRouter();
 const auth = useAuth();
 const theme = useTheme();
@@ -74,9 +73,6 @@ onBeforeUnmount(() => {
           <span class="mute">CNC 数控加工 · 精密机加一车间</span>
         </div>
       </div>
-      <div class="board-head__center">
-        <span class="board-head__tag">{{ route.meta.title }}</span>
-      </div>
       <div class="board-head__right">
         <div class="board-chip">
           <IndLed :tone="online ? 'run' : 'stop'" size="lg" />
@@ -122,12 +118,14 @@ onBeforeUnmount(() => {
 }
 
 .board-head {
-  height: 58px;
+  min-height: 58px;
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 20px;
-  padding: 0 18px;
+  justify-content: space-between;
+  gap: 8px 20px;
+  padding: 8px 18px;
   border-bottom: 1px solid var(--line-strong);
   background: linear-gradient(180deg, rgba(10, 162, 255, 0.09), transparent);
 }
@@ -136,6 +134,7 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   width: 46px;
+  flex: none;
   height: 28px;
   font-family: var(--font-display);
   font-size: 14px;
@@ -153,18 +152,7 @@ onBeforeUnmount(() => {
 }
 .board-head__brand span { font-size: 11px; letter-spacing: 0.08em; }
 
-.board-head__center { flex: 1; display: flex; justify-content: center; }
-.board-head__tag {
-  font-family: var(--font-display);
-  font-size: 13px;
-  letter-spacing: 0.24em;
-  color: var(--c-cyan);
-  padding: 3px 18px;
-  border: 1px solid rgba(22, 211, 211, 0.35);
-  background: rgba(22, 211, 211, 0.07);
-}
-
-.board-head__right { display: flex; align-items: center; gap: 14px; }
+.board-head__right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 100%; }
 .board-chip {
   display: flex;
   align-items: center;
@@ -173,6 +161,7 @@ onBeforeUnmount(() => {
   padding: 4px 10px;
   border: 1px solid var(--line);
   background: var(--sheen);
+  white-space: nowrap;
 }
 .board-clock { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.1; }
 .board-clock b { font-size: 22px; letter-spacing: 0.1em; color: var(--text-strong); }
@@ -188,6 +177,7 @@ onBeforeUnmount(() => {
   color: var(--text-dim);
   font-size: 12px;
   cursor: pointer;
+  white-space: nowrap;
 }
 .board-exit:hover { color: var(--text); border-color: var(--c-primary-dim); }
 
@@ -198,14 +188,30 @@ onBeforeUnmount(() => {
 .board-main { flex: 1; min-height: 0; overflow: auto; }
 
 .board-foot {
-  height: 26px;
+  min-height: 26px;
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 0 18px;
+  gap: 2px 12px;
+  padding: 4px 18px;
   border-top: 1px solid var(--line);
   font-size: 10px;
   letter-spacing: 0.06em;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .board-head, .board-foot { padding-inline: 12px; }
+  .board-head__brand b { font-size: 16px; }
+  .board-clock b { font-size: 16px; }
+  .board-clock span { display: none; }
+}
+
+@media (max-width: 480px) {
+  .board-head__right { gap: 6px; }
+  .board-chip, .board-exit { padding-inline: 7px; }
+  .board-foot { font-size: 9px; letter-spacing: normal; }
 }
 </style>

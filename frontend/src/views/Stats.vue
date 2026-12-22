@@ -240,11 +240,9 @@ onMounted(load);
 </template>
 
 <style scoped>
-.kpi-row { display: grid; grid-template-columns: repeat(8, 1fr); gap: 12px; }
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.grid-3 { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; }
+.grid-3 { --panel-columns: minmax(280px, 1fr) minmax(0, 2fr); }
 .span-2 { min-width: 0; }
-.gauge-wrap { display: grid; grid-template-columns: 1fr 130px; align-items: center; gap: 8px; }
+.gauge-wrap { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr)); align-items: center; gap: 8px; }
 .gauge-rows { display: flex; flex-direction: column; gap: 7px; font-size: 12px; }
 .gauge-rows > div { display: flex; justify-content: space-between; gap: 8px; color: var(--text-dim); }
 .gauge-rows b { color: var(--text-strong); }

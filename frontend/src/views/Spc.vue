@@ -210,10 +210,9 @@ onMounted(loadGroups);
 </template>
 
 <style scoped>
-.kpi-row { display: grid; grid-template-columns: repeat(7, 1fr); gap: 12px; }
-.grid-2 { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 12px; }
-.side { display: grid; grid-template-rows: minmax(0, 1.1fr) minmax(0, 0.9fr); gap: 12px; }
-.cap { display: grid; grid-template-columns: 1fr 148px; align-items: center; }
+.grid-2 { --panel-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
+.side { display: grid; gap: var(--sp-4); }
+.cap { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr)); align-items: center; gap: 8px; }
 .cap__nogauge {
   height: 150px;
   display: flex;
@@ -227,7 +226,7 @@ onMounted(loadGroups);
 }
 .cap__nogauge b { color: var(--text-dim); font-size: 13px; }
 .cap__rows { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
-.cap__rows > div { display: flex; justify-content: space-between; color: var(--text-dim); }
+.cap__rows > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; color: var(--text-dim); }
 .cap__rows b { color: var(--text); }
 .grade { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
 </style>

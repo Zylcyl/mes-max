@@ -446,15 +446,12 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
 .link { background: none; border: none; padding: 0; color: var(--c-primary); cursor: pointer; font-size: 12px; }
 .link:hover { text-decoration: underline; }
 
 .insp-head {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 115px), 1fr));
   gap: 10px;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -462,7 +459,7 @@ onMounted(() => {
   margin-bottom: 12px;
 }
 .insp-head > div { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
-.insp-head b { color: var(--text); }
+.insp-head b { color: var(--text); overflow-wrap: anywhere; }
 
 .item-table { width: 100%; font-size: 12px; }
 .item-table th {
@@ -492,5 +489,4 @@ onMounted(() => {
 .handle-row__bar { height: 9px; background: var(--bg-well); border: 1px solid var(--line); }
 .handle-row__fill { height: 100%; background: linear-gradient(90deg, #0a72ad, var(--c-primary)); }
 .handle-row b { text-align: right; font-size: 12px; }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 </style>

@@ -454,8 +454,7 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.kpi-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
-.grid-2 { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 12px; }
+.grid-2 { --panel-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
 .row-actions { display: flex; gap: 9px; justify-content: flex-end; }
 .link { background: none; border: none; padding: 0; color: var(--c-primary); cursor: pointer; font-size: 12px; }
 .link:hover { text-decoration: underline; }
@@ -466,7 +465,6 @@ onMounted(async () => {
 .confirm { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .confirm__row { display: flex; gap: 10px; font-size: 12.5px; }
 .confirm__row span { color: var(--text-mute); width: 76px; }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 
 .tool-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .tool-kpis {

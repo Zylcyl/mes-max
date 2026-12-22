@@ -5,7 +5,7 @@
  * 交互原则：以「我这台机床现在该干什么」为第一视角，按钮大、步骤少、反馈明确。
  * 所有录入都必须在 3 次点击内完成 —— 操作工手上还戴着沾油的手套。
  */
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import IndPanel from '@/components/ind/IndPanel.vue';
 import IndButton from '@/components/ind/IndButton.vue';
 import IndField from '@/components/ind/IndField.vue';
@@ -30,6 +30,7 @@ const machines = ref([]);
 const machineId = ref(null);
 const tasks = ref({ pending: [], reports: [], tools: [], openAndons: [] });
 const hourly = ref([]);
+let refreshTimer;
 
 const startOpen = ref(false);
 const reportOpen = ref(false);
@@ -79,9 +80,13 @@ async function loadMachines() {
 }
 
 async function loadTasks() {
-  if (!machineId.value) return;
-  tasks.value = await api.terminal.tasks(machineId.value);
-  hourly.value = await api.terminal.hourly(machineId.value);
+  const id = machineId.value;
+  if (!id) return;
+  const nextTasks = await api.terminal.tasks(id);
+  if (machineId.value !== id) return;
+  tasks.value = nextTasks;
+  const nextHourly = await api.terminal.hourly(id);
+  if (machineId.value === id) hourly.value = nextHourly;
 }
 
 function openStart() {
@@ -195,20 +200,34 @@ async function setState(state, reason) {
   await loadMachines();
 }
 
-watch(machineId, () => loadTasks());
+watch(machineId, () => {
+  tasks.value = { pending: [], reports: [], tools: [], openAndons: [] };
+  hourly.value = [];
+  loadTasks().catch(() => {});
+});
 
-onMounted(async () => {
-  await loadMachines();
-  await loadTasks();
-  setInterval(() => {
+onMounted(() => {
+  loadMachines().catch(() => {});
+  refreshTimer = setInterval(() => {
     loadMachines().catch(() => {});
     loadTasks().catch(() => {});
   }, 20000);
 });
+onBeforeUnmount(() => clearInterval(refreshTimer));
 </script>
 
 <template>
   <div class="terminal">
+    <div class="terminal__picker">
+      <IndField label="切换机台">
+        <select v-model="machineId" class="ind-select">
+          <option :value="null" disabled>请选择机台</option>
+          <option v-for="m in machines" :key="m.id" :value="m.id">
+            {{ m.macCode }} · {{ m.macName }} · {{ statusLabel('machine', m.status) }}
+          </option>
+        </select>
+      </IndField>
+    </div>
     <div class="terminal__machines">
       <button
         v-for="m in machines"
@@ -498,14 +517,23 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.terminal { height: 100%; display: flex; flex-direction: column; gap: 10px; padding: 10px; }
-.terminal__machines { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; flex: none; }
+.terminal {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px;
+  overflow: auto;
+  container-type: inline-size;
+}
+.terminal__picker { display: none; }
+.terminal__machines { display: flex; flex-wrap: wrap; gap: 8px; flex: none; }
 .mchip {
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 40px;
-  padding: 0 14px;
+  height: 36px;
+  padding: 0 10px;
   border: 1px solid var(--line);
   border-bottom: 3px solid var(--c-offline);
   background: var(--bg-panel);
@@ -528,25 +556,24 @@ onMounted(async () => {
 }
 
 .terminal__body {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 330px;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 330px);
+  align-items: start;
+  gap: 14px;
 }
-.terminal__main { min-height: 0; }
-.terminal__main :deep(.ind-panel) { height: 100%; }
-.terminal__side { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: 10px; overflow: auto; }
-.terminal__idle { display: grid; place-items: center; height: 100%; }
+.terminal__main, .terminal__side { min-width: 0; }
+.terminal__side { display: grid; gap: 14px; }
+.terminal__idle { display: grid; place-items: center; min-height: 180px; }
 
-.task { display: flex; flex-direction: column; gap: 14px; height: 100%; }
-.task__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.task { display: flex; flex-direction: column; gap: 16px; }
+.task__head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; overflow-wrap: anywhere; }
 .task__order { font-size: 18px; letter-spacing: 0.08em; color: var(--text-strong); }
-.task__proc { display: flex; align-items: center; gap: 8px; font-size: 15px; margin-top: 3px; }
+.task__proc { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 15px; margin-top: 3px; }
 .task__program { text-align: right; display: flex; flex-direction: column; gap: 2px; }
 .task__program b { font-size: 17px; color: var(--c-cyan); }
 
-.task__numbers { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+.task__numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr)); gap: 10px; }
 .tnum {
   display: flex;
   flex-direction: column;
@@ -570,18 +597,21 @@ onMounted(async () => {
   border-top: 1px dashed var(--line);
 }
 .task__meta b { color: var(--text); }
+.task :deep(.ind-bar) { min-height: 14px; }
 
-.task__actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: auto; }
+.task__actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 112px), 1fr)); gap: 10px; }
+.task__actions :deep(.ind-btn) { padding-inline: 8px; }
 
 .queue { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 .queue__item {
   display: grid;
-  grid-template-columns: 132px 150px 78px 130px 88px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 104px), 1fr));
   align-items: center;
   gap: 10px;
   padding: 6px 8px;
   font-size: 12px;
   border-bottom: 1px solid var(--line-soft);
+  overflow-wrap: anywhere;
 }
 .queue__item b { color: var(--text); }
 
@@ -596,8 +626,8 @@ onMounted(async () => {
   border: 1px solid rgba(255, 45, 85, 0.4);
   background: rgba(255, 45, 85, 0.06);
 }
-.andon-btns { display: flex; flex-direction: column; gap: 7px; }
-.state-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.andon-btns, .state-btns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.andon-btns :deep(.ind-btn), .state-btns :deep(.ind-btn) { padding-inline: 6px; }
 .state-info { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; font-size: 11.5px; }
 .state-info > div { display: flex; justify-content: space-between; }
 .state-info b { color: var(--text); }
@@ -614,5 +644,14 @@ onMounted(async () => {
 .confirm__row { display: flex; gap: 10px; font-size: 12.5px; }
 .confirm__row span { color: var(--text-mute); width: 76px; }
 .confirm__row b { color: var(--text); }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+@container (max-width: 950px) {
+  .terminal__picker { display: block; }
+  .terminal__machines { display: none; }
+}
+
+@container (max-width: 800px) {
+  .terminal__body { grid-template-columns: minmax(0, 1fr); }
+  .terminal__side { grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr)); }
+}
 </style>

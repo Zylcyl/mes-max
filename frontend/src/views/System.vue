@@ -710,17 +710,16 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .row-actions { display: flex; gap: 9px; justify-content: flex-end; }
 .link { background: none; border: none; padding: 0; color: var(--c-primary); cursor: pointer; font-size: 12px; }
 .link:hover { text-decoration: underline; }
 .link.danger { color: var(--c-stop); }
 
-.dict-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.dict-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 12px; }
 .dict-list { display: flex; flex-direction: column; padding: 6px 8px; }
 .dict-item {
   display: grid;
-  grid-template-columns: 10px 1fr 92px 26px 26px;
+  grid-template-columns: 10px minmax(0, 1fr) minmax(0, 92px) auto auto;
   align-items: center;
   gap: 8px;
   padding: 5px 4px;
@@ -729,7 +728,7 @@ onMounted(async () => {
 }
 .dict-dot { width: 9px; height: 9px; }
 .dict-label { color: var(--text); }
-.dict-value { font-size: 11px; }
+.dict-value { font-size: 11px; overflow-wrap: anywhere; }
 .dict-item .link { font-size: 11px; }
 
 .profile { display: flex; align-items: center; gap: 14px; }
@@ -746,5 +745,4 @@ onMounted(async () => {
 .profile__info { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
 .profile__info b { font-size: 16px; color: var(--text-strong); }
 .perm-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 </style>

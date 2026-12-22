@@ -66,7 +66,7 @@ function rowCls(row) {
 </script>
 
 <template>
-  <div class="ind-table-wrap">
+  <div class="ind-table-wrap" :tabindex="!loading && !showEmpty ? 0 : undefined">
     <div v-if="loading" class="ind-loading">
       <div class="ind-loading__bar" />
       <span>数据加载中</span>
@@ -78,7 +78,12 @@ function rowCls(row) {
           <th
             v-for="col in columns"
             :key="col.key"
-            :style="{ width: col.width, minWidth: col.minWidth || col.width, textAlign: col.align || 'left' }"
+            :class="{ 'col-actions': col.key === 'actions' }"
+            :style="{
+              '--col-width': col.width,
+              '--col-min-width': col.minWidth || col.width,
+              textAlign: col.align || 'left',
+            }"
           >
             {{ col.title }}
           </th>
@@ -96,7 +101,10 @@ function rowCls(row) {
             v-for="col in columns"
             :key="col.key"
             :style="{ textAlign: col.align || 'left' }"
-            :class="{ num: col.kind === 'num' || col.kind === 'pct' || col.align === 'right' }"
+            :class="{
+              num: col.kind === 'num' || col.kind === 'pct' || col.align === 'right',
+              'col-actions': col.key === 'actions',
+            }"
           >
             <slot name="cell" :row="row" :col="col">
               <template v-if="col.kind === 'tag'">

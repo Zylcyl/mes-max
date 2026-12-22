@@ -176,6 +176,7 @@ const hhmmss = () =>
 <style scoped>
 .login {
   height: 100%;
+  overflow: auto;
   display: grid;
   grid-template-columns: 1.25fr 1fr;
   position: relative;
@@ -337,7 +338,7 @@ const hhmmss = () =>
   align-items: center;
   justify-content: center;
   gap: 16px;
-  padding: 40px 34px;
+  padding: clamp(16px, 5vw, 40px) clamp(12px, 4vw, 34px);
   background: linear-gradient(180deg, var(--sheen), transparent);
 }
 .panel-box {
@@ -386,7 +387,7 @@ const hhmmss = () =>
 .panel-box__accounts { border-top: 1px solid var(--line); padding: 14px 16px 16px; }
 .account {
   display: grid;
-  grid-template-columns: 84px 78px 1fr;
+  grid-template-columns: max-content minmax(55px, 0.75fr) minmax(0, 1fr);
   align-items: center;
   gap: 6px;
   width: 100%;

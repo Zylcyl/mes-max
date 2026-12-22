@@ -213,7 +213,7 @@ onBeforeUnmount(() => {
     </IndPanel>
 
     <!-- 单机详情 -->
-    <div class="monitor" style="display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto">
+    <div class="monitor">
       <IndPanel v-if="active" plain>
         <div class="mhead">
           <div class="mhead__left">
@@ -414,9 +414,17 @@ onBeforeUnmount(() => {
 <style scoped>
 .monitor-page {
   display: grid;
-  grid-template-columns: 292px 1fr;
-  gap: 12px;
-  height: 100%;
+  grid-template-columns: minmax(250px, 292px) minmax(0, 1fr);
+  align-items: start;
+}
+.monitor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+.monitor-page > .ind-panel :deep(.ind-panel__body) {
+  max-height: min(66vh, 580px);
 }
 
 .mlist-filter {
@@ -430,7 +438,7 @@ onBeforeUnmount(() => {
 .mlist { display: flex; flex-direction: column; }
 .mlist__item {
   display: grid;
-  grid-template-columns: 10px 62px 1fr 48px 34px;
+  grid-template-columns: 10px minmax(46px, auto) minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 7px;
   height: 34px;
@@ -461,19 +469,19 @@ onBeforeUnmount(() => {
 
 .mhead { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
 .mhead__left { display: flex; align-items: center; gap: 12px; }
-.mhead__title { display: flex; align-items: center; gap: 10px; }
+.mhead__title { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; }
 .mhead__title b { font-size: 18px; color: var(--text-strong); letter-spacing: 0.06em; }
 .mhead__title span { font-size: 14px; }
 .mhead__meta { font-size: 11px; margin-top: 3px; }
-.mhead__right { display: flex; gap: 22px; }
+.mhead__right { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .mstat { display: flex; flex-direction: column; gap: 2px; font-size: 11px; }
 .mstat span { color: var(--text-mute); }
 .mstat b { font-size: 12px; color: var(--text); }
 
-.mgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.mgrid--three { grid-template-columns: 1fr 1fr 1fr; }
+.mgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr)); gap: var(--sp-4); }
+.mgrid--three { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); }
 
-.live-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.live-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); gap: 10px; }
 .live-cell {
   display: flex;
   flex-direction: column;
@@ -489,7 +497,7 @@ onBeforeUnmount(() => {
 
 .prog-row {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 105px), 1fr));
   gap: 10px;
   margin-top: 10px;
   padding-top: 10px;
@@ -498,7 +506,7 @@ onBeforeUnmount(() => {
 .prog-row > div { display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; }
 .prog-row b { font-size: 12.5px; color: var(--text); }
 
-.oee-wrap { display: grid; grid-template-columns: 1fr 120px; align-items: center; }
+.oee-wrap { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); align-items: center; }
 .oee-mini { display: flex; flex-direction: column; gap: 7px; }
 .oee-mini__row { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-dim); }
 .oee-mini__row b { color: var(--text-strong); }
@@ -524,8 +532,8 @@ onBeforeUnmount(() => {
 .today__rows span { color: var(--text-mute); width: 60px; }
 
 /* 窄屏（笔记本/平板）改为上下堆叠，避免机台清单把详情区挤到不可用 */
-@media (max-width: 1280px) {
-  .monitor-page { display: block; }
-  .monitor-page > * { margin-bottom: 12px; }
+@media (max-width: 1000px) {
+  .monitor-page { grid-template-columns: minmax(0, 1fr); }
+  .monitor-page > .ind-panel :deep(.ind-panel__body) { max-height: 240px; }
 }
 </style>

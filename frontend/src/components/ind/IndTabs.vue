@@ -9,15 +9,17 @@ const emit = defineEmits(['update:modelValue']);
 
 <template>
   <div class="ind-tabs">
-    <div
+    <button
       v-for="t in tabs"
       :key="t.key"
       class="ind-tab"
+      type="button"
+      :aria-pressed="modelValue === t.key"
       :class="{ 'is-active': modelValue === t.key }"
       @click="emit('update:modelValue', t.key)"
     >
       {{ t.label }}
       <span v-if="t.badge !== undefined && t.badge !== null" class="ind-tab__badge">{{ t.badge }}</span>
-    </div>
+    </button>
   </div>
 </template>

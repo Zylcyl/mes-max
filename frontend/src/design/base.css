@@ -116,17 +116,51 @@ select option { background: var(--bg-panel-2); }
 .page {
   height: 100%;
   overflow: auto;
-  padding: var(--sp-4);
+  padding: clamp(10px, 1.4vw, 22px);
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3);
+  gap: var(--sp-4);
   position: relative;
   z-index: 1;
+  container-type: inline-size;
 }
+
+.page > * { flex-shrink: 0; }
 
 .page-grid {
   display: grid;
   gap: var(--sp-3);
+}
+
+.kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr));
+  gap: var(--sp-3);
+}
+
+.grid-2,
+.grid-3 {
+  display: grid;
+  gap: var(--sp-4);
+}
+.grid-2 { grid-template-columns: var(--panel-columns, repeat(2, minmax(0, 1fr))); }
+.grid-3 { grid-template-columns: var(--panel-columns, repeat(3, minmax(0, 1fr))); }
+.grid-2 > *,
+.grid-3 > * { min-width: 0; }
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+.form-grid > * { min-width: 0; }
+
+@container (max-width: 760px) {
+  .grid-2, .grid-3 { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 520px) {
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* 过渡 */

@@ -27,7 +27,7 @@
   --text: #dbe6f0;
   --text-strong: #f2f7fb;
   --text-dim: #8b9db0;
-  --text-mute: #5d6f81;
+  --text-mute: #8295a8;
 
   /* ---------- 主色与状态色 ---------- */
   --c-primary: #0aa2ff;
@@ -65,7 +65,7 @@
   --sp-8: 32px;
 
   --h-topbar: 50px;
-  --h-nav: 42px;
+  --h-nav: 38px;
   --row-h: 32px;
 
   /* ---------- 阴影与发光 ---------- */

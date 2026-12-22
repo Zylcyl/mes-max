@@ -419,14 +419,14 @@ onMounted(async () => {
 .link.warn { color: var(--c-idle); }
 
 .detail { display: flex; flex-direction: column; }
-.detail__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
-.detail__title { display: flex; align-items: center; gap: 10px; }
+.detail__head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.detail__title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; }
 .detail__title b { font-size: 17px; color: var(--text-strong); letter-spacing: 0.05em; }
-.detail__actions { display: flex; gap: 8px; }
+.detail__actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .detail__kpis {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 90px), 1fr));
   gap: 10px;
   margin-top: 14px;
   padding: 12px 0;
@@ -450,5 +450,4 @@ onMounted(async () => {
 .kit-table .num { text-align: right; font-family: var(--font-num); }
 
 .kit { margin-top: 16px; }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 </style>

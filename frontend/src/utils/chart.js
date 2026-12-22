@@ -232,7 +232,7 @@ export function gaugeOption({ value, max = 100, unit = '%', label = '', target =
         endAngle: -30,
         min: 0,
         max,
-        radius: '96%',
+        radius: '84%',
         center: ['50%', '62%'],
         progress: { show: true, width: 10, itemStyle: { color } },
         axisLine: {
@@ -244,7 +244,7 @@ export function gaugeOption({ value, max = 100, unit = '%', label = '', target =
         pointer: { show: false },
         axisTick: { show: true, distance: -16, length: 4, lineStyle: { color: '#2b3742', width: 1 } },
         splitLine: { show: true, distance: -20, length: 8, lineStyle: { color: '#3a4b5e', width: 1.4 } },
-        axisLabel: { show: true, distance: -34, color: CHART_COLORS.mute, fontSize: 9, fontFamily: numFont },
+        axisLabel: { show: true, distance: -26, color: CHART_COLORS.mute, fontSize: 9, fontFamily: numFont },
         detail: {
           valueAnimation: true,
           offsetCenter: [0, '-6%'],

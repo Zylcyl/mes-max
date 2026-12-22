@@ -241,9 +241,8 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
-.andon-board { display: grid; grid-template-columns: minmax(0, 1.35fr) 400px; gap: 12px; min-height: 320px; }
-.andon-side { display: grid; grid-template-rows: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.andon-board { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: var(--sp-4); }
+.andon-side { display: grid; gap: var(--sp-4); }
 
 .open-list { display: flex; flex-direction: column; gap: 8px; padding: 10px; }
 .call {
@@ -259,7 +258,7 @@ onMounted(async () => {
 .call--idle { border-left-color: var(--c-idle); background: rgba(245, 165, 36, 0.06); }
 .call--maint { border-left-color: var(--c-maint); }
 .call--info { border-left-color: var(--c-info); }
-.call__head { display: flex; align-items: center; gap: 9px; font-size: 13px; }
+.call__head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 9px; font-size: 13px; }
 .call__head b { color: var(--text-strong); }
 .call__no { margin-left: auto; font-size: 11px; color: var(--text-mute); }
 .call__timer { font-size: 13px; color: var(--c-idle); }
@@ -270,4 +269,8 @@ onMounted(async () => {
 .row-actions { display: flex; gap: 10px; justify-content: flex-end; }
 .link { background: none; border: none; padding: 0; color: var(--c-primary); cursor: pointer; font-size: 12px; }
 .link:hover { text-decoration: underline; }
+@container (max-width: 760px) {
+  .andon-board { grid-template-columns: minmax(0, 1fr); }
+  .andon-side { grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); }
+}
 </style>

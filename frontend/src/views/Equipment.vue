@@ -516,8 +516,6 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.kpi-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .link { background: none; border: none; padding: 0; color: var(--c-primary); cursor: pointer; font-size: 12px; }
 .link:hover { text-decoration: underline; }
 .row-actions { display: flex; gap: 10px; justify-content: flex-end; }
@@ -527,15 +525,15 @@ onMounted(async () => {
 .sheet__row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 8px 0;
   border-bottom: 1px dashed var(--line-soft);
 }
-.sheet__item { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; font-size: 12.5px; }
-.sheet__actions { display: flex; gap: 7px; }
+.sheet__item { display: flex; flex-direction: column; gap: 3px; flex: 1 1 110px; min-width: 0; font-size: 12.5px; }
+.sheet__actions { display: flex; flex-wrap: wrap; gap: 7px; }
 
 .confirm { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .confirm__row { display: flex; gap: 10px; font-size: 12.5px; }
 .confirm__row span { color: var(--text-mute); width: 76px; }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 </style>

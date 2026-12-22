@@ -22,6 +22,7 @@ const dict = useDict();
 const theme = useTheme();
 
 const collapsed = ref(false);
+const mobileNavOpen = ref(false);
 const clock = ref(new Date());
 const online = ref(false);
 const openAndon = ref(0);
@@ -153,8 +154,22 @@ async function doLogout() {
 </script>
 
 <template>
-  <div class="console" :class="{ 'console--collapsed': collapsed }">
+  <div
+    class="console"
+    :class="{ 'console--collapsed': collapsed }"
+    @keydown.esc="mobileNavOpen = false; showUserMenu = false"
+  >
     <header class="topbar">
+      <button
+        type="button"
+        class="nav-toggle"
+        :aria-expanded="mobileNavOpen"
+        aria-controls="console-nav"
+        @click="mobileNavOpen = !mobileNavOpen"
+      >
+        <IndIcon name="system" :size="15" />
+        导航
+      </button>
       <div class="brand">
         <div class="brand__mark">
           <span class="brand__mark-a" />
@@ -175,19 +190,19 @@ async function doLogout() {
       </div>
 
       <div class="topbar__right">
-        <div class="chip">
+        <div class="chip chip--status">
           <IndLed :tone="online ? 'run' : 'stop'" />
           <span class="mono">{{ online ? '实时通道在线' : '实时通道断开' }}</span>
         </div>
-        <div class="chip">
+        <div class="chip chip--shift">
           <span class="mute">班次</span>
           <b class="mono">{{ shiftName }}</b>
         </div>
-        <div v-if="openAndon" class="chip chip--alarm" @click="router.push('/andon')">
+        <button v-if="openAndon" type="button" class="chip chip--alarm" @click="router.push('/andon')">
           <IndLed tone="alarm" />
           <span class="mono">安灯 {{ openAndon }} 条待处理</span>
-        </div>
-        <div class="clock">
+        </button>
+        <div class="clock" :title="dateText">
           <b class="mono">{{ timeText }}</b>
           <span class="mute mono">{{ dateText }}</span>
         </div>
@@ -200,11 +215,11 @@ async function doLogout() {
           <span class="mono">{{ theme.isLight ? '深色' : '浅色' }}</span>
         </button>
         <IndButton variant="ghost" size="sm" @click="router.push('/board')">全屏看板</IndButton>
-        <div class="user" @click="showUserMenu = !showUserMenu">
+        <button class="user" type="button" :aria-expanded="showUserMenu" @click="showUserMenu = !showUserMenu">
           <IndIcon name="user" :size="14" />
           <span>{{ auth.displayName }}</span>
           <span class="mute">{{ auth.roleName }}</span>
-        </div>
+        </button>
         <div v-if="showUserMenu" class="user-menu" @mouseleave="showUserMenu = false">
           <div class="user-menu__head">
             <b>{{ auth.displayName }}</b>
@@ -221,7 +236,8 @@ async function doLogout() {
     </header>
 
     <div class="console__body">
-      <nav class="nav">
+      <button v-if="mobileNavOpen" type="button" class="nav-backdrop" aria-label="关闭导航" @click="mobileNavOpen = false" />
+      <nav id="console-nav" class="nav" :class="{ 'nav--open': mobileNavOpen }" aria-label="主导航">
         <button class="nav__collapse" @click="collapsed = !collapsed">
           <span class="mono">{{ collapsed ? '»' : '«' }}</span>
           <span v-if="!collapsed">收起导航</span>
@@ -235,9 +251,10 @@ async function doLogout() {
             class="nav__item"
             :class="{ 'is-active': route.path === it.path }"
             :title="it.title"
+            @click="mobileNavOpen = false"
           >
             <IndIcon :name="it.icon" />
-            <span v-if="!collapsed" class="nav__item-text">{{ it.title }}</span>
+            <span class="nav__item-text">{{ it.title }}</span>
             <span
               v-if="it.badgeKey === 'andon' && openAndon && !collapsed"
               class="nav__badge mono"
@@ -266,15 +283,17 @@ async function doLogout() {
 
 /* ---------------- 顶栏 ---------------- */
 .topbar {
-  height: var(--h-topbar);
+  min-height: var(--h-topbar);
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
-  padding: 0 14px 0 0;
+  gap: 6px 14px;
+  padding: 6px 14px;
   background: var(--topbar-bg);
   border-bottom: 1px solid var(--line-strong);
   position: relative;
+  z-index: 5;
 }
 .topbar::after {
   content: '';
@@ -286,15 +305,10 @@ async function doLogout() {
 }
 
 .brand {
-  width: 210px;
   flex: none;
-  height: 100%;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 14px;
-  background: linear-gradient(90deg, rgba(10, 162, 255, 0.16), transparent);
-  border-right: 1px solid var(--line);
 }
 .brand__mark {
   position: relative;
@@ -326,14 +340,17 @@ async function doLogout() {
 .brand__text span { font-size: 10px; letter-spacing: 0.14em; color: var(--text-mute); }
 
 .topbar__divider { width: 1px; height: 24px; background: var(--line); }
-.topbar__title { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.topbar__title { display: flex; align-items: center; gap: 6px; font-size: 13px; min-width: 0; }
 .topbar__title b { color: var(--text-strong); letter-spacing: 0.06em; }
 
 .topbar__right {
   margin-left: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-end;
+  gap: 6px 10px;
+  min-width: 0;
 }
 .chip {
   display: flex;
@@ -345,6 +362,7 @@ async function doLogout() {
   border-radius: var(--radius);
   background: var(--sheen);
   font-size: 11px;
+  white-space: nowrap;
 }
 .chip--alarm {
   border-color: rgba(255, 45, 85, 0.5);
@@ -382,13 +400,15 @@ async function doLogout() {
   background: var(--sheen);
   cursor: pointer;
   font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
 }
 .user:hover { border-color: var(--line-strong); }
 .user span:first-of-type { color: var(--text); }
 
 .user-menu {
   position: absolute;
-  top: calc(var(--h-topbar) - 6px);
+  top: 100%;
   right: 14px;
   width: 190px;
   background: var(--bg-panel-2);
@@ -422,7 +442,8 @@ async function doLogout() {
 .user-menu__item:hover { background: var(--bg-hover); color: var(--text); }
 
 /* ---------------- 主体 ---------------- */
-.console__body { flex: 1; display: flex; min-height: 0; }
+.console__body { flex: 1; display: flex; min-height: 0; position: relative; }
+.nav-toggle, .nav-backdrop { display: none; }
 
 .nav {
   width: 186px;
@@ -488,6 +509,7 @@ async function doLogout() {
   box-shadow: var(--glow-primary);
 }
 .console--collapsed .nav__item { justify-content: center; padding: 0; }
+.console--collapsed .nav__item-text { display: none; }
 .nav__item-text { flex: 1; }
 .nav__badge {
   min-width: 18px;
@@ -510,18 +532,43 @@ async function doLogout() {
   overflow: hidden;
 }
 
-/* 窄屏（笔记本/平板）自动收起导航文字，把宽度让给内容区 */
 @media (max-width: 1100px) {
-  .nav { width: 52px; }
-  .nav__item { justify-content: center; padding: 0; }
-  .nav__item-text,
-  .nav__group-title,
-  .nav__badge,
-  .nav__collapse span:last-child { display: none; }
-  .brand { width: 132px; }
-  .brand__text span { display: none; }
-  .topbar__title { display: none; }
-  .chip { display: none; }
-  .chip--alarm { display: flex; }
+  .nav { width: 152px; }
+  .topbar__right { gap: 6px; }
+  .topbar__title > .mute, .brand__text span, .clock span { display: none; }
+}
+
+@media (max-width: 820px) {
+  .topbar { padding-inline: 10px; gap: 6px 10px; }
+  .topbar__right { flex-basis: 100%; justify-content: flex-start; }
+  .topbar__divider { display: none; }
+  .topbar__title { margin-left: auto; }
+  .nav-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 8px;
+    background: var(--bg-panel);
+    border: 1px solid var(--line-strong);
+    cursor: pointer;
+  }
+  .nav, .console--collapsed .nav {
+    display: none;
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 4;
+    width: min(220px, 85vw);
+  }
+  .nav.nav--open { display: block; }
+  .nav-backdrop { display: block; position: absolute; inset: 0; z-index: 3; border: 0; background: var(--mask); }
+  .nav__collapse { display: none; }
+  .console--collapsed .nav__item { justify-content: flex-start; padding: 0 10px; }
+  .console--collapsed .nav__item-text { display: block; }
+}
+
+@media (max-width: 520px) {
+  .topbar__right .user { padding-inline: 6px; }
+  .user > .mute { display: none; }
+  .topbar__right .clock { margin-left: auto; }
 }
 </style>

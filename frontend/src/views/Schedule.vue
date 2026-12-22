@@ -150,7 +150,7 @@ onMounted(load);
 </script>
 
 <template>
-  <div class="page" style="gap: 12px">
+  <div class="page">
     <IndPanel plain>
       <div class="ind-toolbar">
         <IndField label="工作中心" width="150px">
@@ -177,7 +177,7 @@ onMounted(load);
     </IndPanel>
 
     <div class="sched">
-      <IndPanel title="排产甘特图" sub="JOBSHOP SCHEDULING GANTT" flush>
+      <IndPanel class="sched__gantt" title="排产甘特图" flush>
         <template #tools>
           <div class="legend">
             <span><i class="dot dot--run" />加工中</span>
@@ -283,18 +283,17 @@ onMounted(load);
 <style scoped>
 .sched {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 372px;
-  gap: 12px;
-  flex: 1;
-  min-height: 0;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 34%);
+  gap: var(--sp-4);
 }
-.sched__side { display: grid; grid-template-rows: minmax(0, 0.95fr) minmax(0, 1.05fr); gap: 12px; min-height: 0; }
+.sched__gantt { height: clamp(440px, 72vh, 720px); }
+.sched__side { display: grid; grid-template-rows: minmax(180px, 1fr) minmax(230px, 1fr); gap: var(--sp-4); min-width: 0; }
 
-.summary { display: flex; gap: 16px; font-size: 12px; color: var(--text-dim); }
+.summary { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--text-dim); }
 .summary b { color: var(--text-strong); margin-left: 3px; }
 
-.legend { display: flex; gap: 12px; font-size: 11px; color: var(--text-dim); }
-.legend span { display: flex; align-items: center; gap: 5px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--text-dim); }
+.legend span { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
 .dot { width: 8px; height: 8px; display: inline-block; border: 1px solid currentColor; }
 .dot--run { background: var(--c-run); color: var(--c-run); }
 .dot--idle { background: var(--c-idle); color: var(--c-idle); }
@@ -312,6 +311,7 @@ onMounted(load);
 
 .assign-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
@@ -321,5 +321,10 @@ onMounted(load);
   font-size: 12px;
 }
 .assign-head b { font-size: 14px; color: var(--text-strong); }
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@container (max-width: 900px) {
+  .sched { grid-template-columns: minmax(0, 1fr); }
+  .sched__gantt { height: clamp(340px, 58vh, 500px); }
+  .sched__side { grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); grid-template-rows: none; }
+  .sched__side > .ind-panel { height: 300px; }
+}
 </style>

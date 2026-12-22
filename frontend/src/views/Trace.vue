@@ -400,19 +400,16 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.kpi-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.trace-grid { display: grid; grid-template-columns: minmax(0, 520px) minmax(0, 1fr); gap: 12px; flex: 1; min-height: 0; }
-.trace-result { min-height: 0; }
-.trace-result :deep(.ind-panel) { height: 100%; }
-.trace-empty { display: grid; place-items: center; height: 100%; }
+.trace-grid { display: grid; grid-template-columns: minmax(0, 40%) minmax(0, 1fr); gap: var(--sp-4); align-items: start; }
+.trace-result { min-width: 0; }
+.trace-empty { display: grid; place-items: center; min-height: 180px; }
 .link { background: none; border: none; padding: 0; color: var(--c-primary); cursor: pointer; font-size: 12px; }
 .link:hover { text-decoration: underline; }
 
 .fw__head { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
-.fw__sn { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.fw__sn { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; overflow-wrap: anywhere; }
 .fw__sn b { font-size: 17px; color: var(--text-strong); letter-spacing: 0.05em; }
-.fgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px 16px; }
+.fgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 122px), 1fr)); gap: 8px 16px; overflow-wrap: anywhere; }
 .fgrid > div { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
 .fgrid span { color: var(--text-mute); font-size: 11px; }
 .fw__batch { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
@@ -437,5 +434,9 @@ onMounted(async () => {
   border: 1px solid var(--line);
   background: var(--sheen);
   color: var(--text-dim);
+}
+@container (max-width: 950px) {
+  .trace-grid { grid-template-columns: minmax(0, 1fr); }
+  .trace-grid > .ind-panel :deep(.ind-table-wrap) { max-height: 300px; }
 }
 </style>
