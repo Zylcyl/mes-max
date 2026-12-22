@@ -3524,4 +3524,42 @@ class IndustrialRegressionTest {
         assertTrue(logs.stream().allMatch(l -> "合格".equals(l.getQcResult())));
         assertEquals(Boolean.TRUE, traceController.forward(snCode).getData().get("qualified"));
     }
+
+    // ------------------------------------------------------------------
+    // 检验中的工序不能删除唯一一张终检单（单删与批量删除都必须拒绝）
+    // ------------------------------------------------------------------
+    @Test
+    @Transactional
+    void cannotDeleteOnlyFinalInspectionWhileStepInspecting() {
+        MdMachine machine = machineMapper.selectById(1L);
+        machine.setStatus("IDLE");
+        machine.setRunState("IDLE");
+        machineMapper.updateById(machine);
+        String tag = "T-KEEP-FINAL-" + System.nanoTime();
+        ProdOrder order = insertOrder(tag, "保留唯一终检单", BigDecimal.ONE, "IN_PROGRESS");
+        ProdOrderStep step = newInspectionStep(order, machine, "DISPATCHED");
+        ProdDispatch d = newDispatch(order, step, machine, tag + "-DP");
+        productionService.startWork(d.getId(), null);
+        productionService.reportWork(reportReq(d.getId(), BigDecimal.ONE, BigDecimal.ZERO, 5.0, 0.0), false);
+
+        assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus());
+        QcInspection ins = latestFinalInspection(step.getId());
+        assertNotNull(ins);
+        assertEquals("PENDING", ins.getResult());
+
+        assertThrows(BizException.class, () -> qualityController.delete(ins.getId()),
+                "检验中的工序不能删除唯一终检单");
+        assertNotNull(qcInspectionMapper.selectById(ins.getId()), "拒绝删除后终检单应保留");
+        assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus());
+
+        assertThrows(BizException.class, () -> qualityController.deleteBatch(List.of(ins.getId())),
+                "批量删除也不能删掉检验中工序的唯一终检单");
+        assertNotNull(qcInspectionMapper.selectById(ins.getId()));
+        assertEquals("INSPECTING", stepMapper.selectById(step.getId()).getStatus());
+
+        fillAndPassItems(ins.getId());
+        qualityController.judge(ins.getId(), null);
+        assertEquals("FINISHED", stepMapper.selectById(step.getId()).getStatus());
+        assertEquals("FINISHED", orderMapper.selectById(order.getId()).getStatus());
+    }
 }

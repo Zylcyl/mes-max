@@ -26,6 +26,8 @@ import org.springframework.web.bind.annotation.*;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -286,11 +288,32 @@ public class QualityController extends BaseCrudController<QcInspection> {
         QcInspection ins = lockInspection(probe);
         if (ins != null) {
             requireUnlocked(ins);
+            if ("FINAL".equals(ins.getInspType())) {
+                requireFinalInspectionRemains(ins.getStepId(), Set.of(id));
+            }
             itemMapper.delete(new QueryWrapper<QcInspectionItem>().eq("inspection_id", id));
             mapper.deleteById(id);
             afterFinalInspectionDeleted(ins);
         }
         return R.ok("删除成功", null);
+    }
+
+    /**
+     * 检验中的工序必须至少保留一张终检单作为判定入口；
+     * 删除唯一一张待判定终检单会让工序停在 INSPECTING 且无单可判，成为流程死点。
+     */
+    private void requireFinalInspectionRemains(Long stepId, Collection<Long> deletingIds) {
+        if (stepId == null) return;
+        ProdOrderStep step = stepMapper.selectById(stepId);
+        if (step == null || !"INSPECTING".equals(step.getStatus())) return;
+        QueryWrapper<QcInspection> qw = new QueryWrapper<QcInspection>()
+                .eq("step_id", stepId).eq("insp_type", "FINAL");
+        if (deletingIds != null && !deletingIds.isEmpty()) qw.notIn("id", deletingIds);
+        Long remaining = mapper.selectCount(qw);
+        if (remaining == null || remaining == 0) {
+            throw new BizException(BizException.CONFLICT,
+                    "工序「" + step.getProcName() + "」正在检验中，不能删除唯一的终检单，否则无法判定放行");
+        }
     }
 
     /**
@@ -353,16 +376,23 @@ public class QualityController extends BaseCrudController<QcInspection> {
             if (orderId != null) orderIds.add(orderId);
         }
         for (Long orderId : orderIds) productionService.lockOrderForInspection(orderId);
-        for (Long id : inspectionIds) {
-            QcInspection ins = mapper.selectOne(new QueryWrapper<QcInspection>()
-                    .eq("id", id).last("FOR UPDATE"));
-            if (ins != null) requireUnlocked(ins);
-        }
         List<QcInspection> deletedInspections = new ArrayList<>();
         for (Long id : inspectionIds) {
             QcInspection ins = mapper.selectOne(new QueryWrapper<QcInspection>()
                     .eq("id", id).last("FOR UPDATE"));
-            if (ins != null) deletedInspections.add(ins);
+            if (ins != null) {
+                requireUnlocked(ins);
+                deletedInspections.add(ins);
+            }
+        }
+        Set<Long> checkedSteps = new HashSet<>();
+        for (QcInspection ins : deletedInspections) {
+            if ("FINAL".equals(ins.getInspType()) && ins.getStepId() != null
+                    && checkedSteps.add(ins.getStepId())) {
+                requireFinalInspectionRemains(ins.getStepId(), inspectionIds);
+            }
+        }
+        for (Long id : inspectionIds) {
             itemMapper.delete(new QueryWrapper<QcInspectionItem>().eq("inspection_id", id));
         }
         mapper.deleteBatchIds(inspectionIds);
