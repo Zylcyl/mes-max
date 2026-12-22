@@ -56,7 +56,7 @@ node tools/verify-jwt-persist.mjs backend backend/target/mes-max-backend.jar
 
 ```bash
 cd backend
-mvn test        # 16 项：JWT 签发/篡改/过期/无 exp、OEE 口径、口令哈希、种子口令守卫、业务码约定
+mvn clean package   # 70 项：JWT 签发/篡改/过期/无 exp、OEE 口径、口令哈希、种子口令守卫、工业回归（并发/状态机/追溯/质量）
 ```
 
 ## 前端开发服务器（受限环境替代方案）
