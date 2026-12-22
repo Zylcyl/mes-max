@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MES-MAX · 面向 CNC 数控加工行业的开源 MES</title>
+  <meta name="description" content="面向 CNC 数控加工 / 精密机加车间的开源 MES：工单排产、车间触屏报工、首件/巡检/终检与 SPC、刀具寿命、设备维保、序列号正反向追溯、OEE 看板与 SSE 实时监控；Spring Boot 3 + Vue 3 自研 HMI 风格界面，H2 开箱即跑 / MySQL + Docker 一键部署，MIT 开源。">
+  <meta name="theme-color" content="#080c11">
+  <link rel="stylesheet" href="./showcase.css">
+</head>
+<body>
+  <header class="site-head">
+    <div class="wrap">
+      <a class="brand" href="#top" aria-label="MES-MAX 首页">
+        <span class="brand__mark" aria-hidden="true"></span>
+        <span>
+          <b>MES-MAX</b>
+          <span>CNC MANUFACTURING EXECUTION</span>
+        </span>
+      </a>
+      <nav class="site-nav" aria-label="页面导航">
+        <a href="#features">功能</a>
+        <a href="#architecture">架构</a>
+        <a href="#data">数据说明</a>
+        <a href="#start">快速开始</a>
+        <a href="#docs">文档</a>
+      </nav>
+      <a class="head-github" href="https://github.com/Zylcyl/mes-max" target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap">
+        <div>
+          <span class="eyebrow"><i></i> CNC 数控加工 · 开源 MES · MIT</span>
+          <h1>MES-<em>MAX</em></h1>
+          <p class="hero__sub">面向 CNC 数控加工 / 精密机加车间的开源制造执行系统。把「工单 — 机台 — 人 — 程序 — 刀具 — 毛坯 — 质量」用数据串起来，让车间从凭经验变成看数据。</p>
+          <div class="hero__chips">
+            <span class="chip chip--blue">Spring Boot 3.2</span>
+            <span class="chip chip--green">Vue 3 + Vite</span>
+            <span class="chip">H2 / MySQL 8</span>
+            <span class="chip">SSE 实时看板</span>
+            <span class="chip">Docker 一键部署</span>
+          </div>
+          <div class="hero__actions">
+            <a class="btn btn--primary" href="https://github.com/Zylcyl/mes-max" target="_blank" rel="noopener">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+              查看源码
+            </a>
+            <a class="btn" href="#start">快速开始</a>
+            <a class="btn" href="#docs">阅读文档</a>
+          </div>
+          <p class="hero__note">
+            <span aria-hidden="true">⚠</span>
+            <span><b>演示数据说明：</b>默认启动会写入示例主数据、生成 14 天演示流水并由设备模拟器生成机台实时数据；真实数据接入方式与接口边界见下方「数据说明」。</span>
+          </p>
+        </div>
+
+        <div class="board-shell" aria-label="车间实时看板示意">
+          <div class="board-head">
+            <b>车间实时看板</b>
+            <span style="color:var(--text-mute);font-size:10px">/ SCADA OVERVIEW</span>
+            <span class="live"><i></i>SSE LIVE</span>
+          </div>
+          <div class="board-body">
+            <div class="board-kpis">
+              <div class="bkpi"><span>在线机台</span><b>12<small> / 12</small></b></div>
+              <div class="bkpi bkpi--ok"><span>运行中</span><b>10<small> 台</small></b></div>
+              <div class="bkpi"><span>今日产出</span><b>238<small> 件</small></b></div>
+              <div class="bkpi bkpi--warn"><span>待处理安灯</span><b>02<small> 条</small></b></div>
+            </div>
+            <div class="board-main">
+              <div class="panel">
+                <div class="panel__title">
+                  机台状态矩阵
+                  <span class="legend">
+                    <span><i style="background:var(--run)"></i>运行</span>
+                    <span><i style="background:var(--idle)"></i>待机</span>
+                    <span><i style="background:var(--alarm)"></i>报警</span>
+                  </span>
+                </div>
+                <div class="machines">
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-001</div><div class="mcard__proc">精铣 · OP05</div><div class="mcard__prog mono">O1050_VMC_NC</div></div>
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-002</div><div class="mcard__proc">粗车 · OP01</div><div class="mcard__prog mono">O1010_LATHE_NC</div></div>
+                  <div class="mcard st-alarm"><div class="mcard__top"><i></i>MC-003</div><div class="mcard__proc">钻孔 · OP10</div><div class="mcard__prog mono">SV0432 伺服过载</div></div>
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-004</div><div class="mcard__proc">精车 · OP02</div><div class="mcard__prog mono">O1020_TURN_NC</div></div>
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-005</div><div class="mcard__proc">磨削 · OP20</div><div class="mcard__prog mono">O1055_GRIND_NC</div></div>
+                  <div class="mcard st-idle"><div class="mcard__top"><i></i>MC-006</div><div class="mcard__proc">待料</div><div class="mcard__prog mono">待派工</div></div>
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-007</div><div class="mcard__proc">车削 · OP03</div><div class="mcard__prog mono">O1030_TURN_NC</div></div>
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-008</div><div class="mcard__proc">铣削 · OP06</div><div class="mcard__prog mono">O1060_VMC_NC</div></div>
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-009</div><div class="mcard__proc">钻孔 · OP12</div><div class="mcard__prog mono">O1062_DRILL_NC</div></div>
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-010</div><div class="mcard__proc">精铣 · OP07</div><div class="mcard__prog mono">O1070_VMC_NC</div></div>
+                  <div class="mcard st-run"><div class="mcard__top"><i></i>MC-011</div><div class="mcard__proc">检验 · OP30</div><div class="mcard__prog mono">终检待判定</div></div>
+                  <div class="mcard st-off"><div class="mcard__top"><i></i>MC-012</div><div class="mcard__proc">离线</div><div class="mcard__prog mono">通讯中断</div></div>
+                </div>
+              </div>
+              <div class="board-side">
+                <div class="panel">
+                  <div class="panel__title">设备综合效率 OEE</div>
+                  <div class="oee-box">
+                    <div class="oee-ring"><b>78%</b><small>OEE</small></div>
+                    <div class="oee-list">
+                      <div><span>时间开动率</span><b>86.4%</b></div>
+                      <div><span>性能开动率</span><b>93.2%</b></div>
+                      <div><span>合格品率</span><b>97.1%</b></div>
+                    </div>
+                  </div>
+                </div>
+                <div class="panel">
+                  <div class="panel__title">小时节拍</div>
+                  <div class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="strip">
+      <div class="wrap">
+        <div class="strip__item"><b>8+</b><span>业务域 · 从主数据到追溯报表</span></div>
+        <div class="strip__item"><b>42</b><span>数据表 · 工单到序列号全链路留痕</span></div>
+        <div class="strip__item"><b>227</b><span>后端接口 · 含 18 个资源通用 CRUD</span></div>
+        <div class="strip__item"><b>70/70</b><span>后端测试通过 · 含并发与追溯回归</span></div>
+      </div>
+    </div>
+
+    <section class="section" id="features">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <div class="section-kicker">// CAPABILITIES</div>
+          <h2>面向 CNC 现场的完整闭环</h2>
+          <p>不是通用后台模板：状态机、定额快照、质量门禁与序列号追溯都按机加工车间的真实作业方式建模。</p>
+        </div>
+        <div class="features">
+          <article class="feature reveal">
+            <div class="feature__icon"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="18" cy="18" r="3"/><path d="M18 15v-3"/></svg></div>
+            <h3>生产订单与排产</h3>
+            <p>订单下达时快照定额与 NC 程序号；有限产能自动排产按优先级、交期与机台负荷避让已有任务。</p>
+            <span class="feature__tag">ORDER / SCHEDULE</span>
+          </article>
+          <article class="feature reveal">
+            <div class="feature__icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1"/><path d="M8 21h8M12 17v4M7 9h4M7 12h7"/></svg></div>
+            <h3>车间触屏报工</h3>
+            <p>以机台为第一视角：开工校验程序号、分批报工、完工数量三级联动、停机与安灯快捷登记。</p>
+            <span class="feature__tag">SHOPFLOOR TERMINAL</span>
+          </article>
+          <article class="feature reveal">
+            <div class="feature__icon"><svg viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></div>
+            <h3>质量检验与 SPC</h3>
+            <p>首件/巡检/终检、检验项自动判定；终检 PASS 才放行检验工序；I-MR 控制图与 Cp/CpK 能力分析。</p>
+            <span class="feature__tag">QUALITY / SPC</span>
+          </article>
+          <article class="feature reveal">
+            <div class="feature__icon"><svg viewBox="0 0 24 24"><path d="M12 2l7 4v6c0 5-3 8.5-7 10-4-1.5-7-5-7-10V6l7-4Z"/><path d="M9 12l2 2 4-4"/></svg></div>
+            <h3>序列号正反向追溯</h3>
+            <p>报工自动生成序列号与工序记录；正向查单件全履历，反向按批次、刀具、机床、程序定位受影响工件。</p>
+            <span class="feature__tag">TRACEABILITY</span>
+          </article>
+          <article class="feature reveal">
+            <div class="feature__icon"><svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h16"/><path d="M7 15l4-5 3 3 4-6"/></svg></div>
+            <h3>OEE 与车间看板</h3>
+            <p>设备实时态每 2 秒经 SSE 推送；OEE 口径统一，三级分解到工作中心与单机，指标缺失不编造。</p>
+            <span class="feature__tag">OEE / SSE</span>
+          </article>
+          <article class="feature reveal">
+            <div class="feature__icon"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5 5L3 18l3 3 6.7-6.7a4 4 0 0 0 5-5l-2.4 2.4-2.3-2.3 2.4-2.4Z"/></svg></div>
+            <h3>刀具寿命管理</h3>
+            <p>装刀/卸刀/刃磨/对刀留痕；寿命预警、满寿命拒绝装刀，刀具使用记录可与追溯链互相印证。</p>
+            <span class="feature__tag">TOOLING</span>
+          </article>
+          <article class="feature reveal">
+            <div class="feature__icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg></div>
+            <h3>设备点检与维保</h3>
+            <p>班前点检、保养计划生成工单、故障响应关闭自动生成停机记录；MTTR / MTBF 自动计算。</p>
+            <span class="feature__tag">EQUIPMENT</span>
+          </article>
+          <article class="feature reveal">
+            <div class="feature__icon"><svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="1"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><circle cx="12" cy="16" r="1"/></svg></div>
+            <h3>权限与操作留痕</h3>
+            <p>自研无依赖 JWT + 模块权限校验；所有写操作记录模块、接口、耗时与结果，生产数据可审计。</p>
+            <span class="feature__tag">SECURITY / AUDIT</span>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--alt" id="architecture">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <div class="section-kicker">// ARCHITECTURE</div>
+          <h2>分层清晰、可离线部署的单体架构</h2>
+          <p>没有外部 CDN、没有通用 UI 组件库；前端为自研工业化设计系统 <span class="mono">ind-*</span>，后端按业务域分包。</p>
+        </div>
+        <div class="arch">
+          <div class="arch__layer reveal">
+            <div class="arch__dot"></div>
+            <h3>展示层</h3>
+            <p>车间大屏、控制台、触屏报工终端。Vue 3 + Pinia + ECharts，自研 HMI/SCADA 风格控件。</p>
+            <code>Vue 3</code><code>Vite</code><code>ECharts</code>
+          </div>
+          <div class="arch__layer reveal">
+            <div class="arch__dot"></div>
+            <h3>接口层</h3>
+            <p>REST API + SSE 单向推送；统一响应结构、JWT 鉴权、模块权限与操作日志拦截器。</p>
+            <code>Spring Boot 3.2</code><code>SSE</code><code>JWT</code>
+          </div>
+          <div class="arch__layer reveal">
+            <div class="arch__dot"></div>
+            <h3>业务层</h3>
+            <p>认证、主数据、生产执行、质量、刀具、设备、追溯、看板、报表；状态机与行锁保护关键并发。</p>
+            <code>MyBatis-Plus</code><code>九大业务包</code>
+          </div>
+          <div class="arch__layer reveal">
+            <div class="arch__dot"></div>
+            <h3>数据与设备层</h3>
+            <p>H2 开箱即跑 / MySQL 8 生产；设备实时态内存注册表 + 遥测历史表，模拟器可替换为真实网关。</p>
+            <code>H2</code><code>MySQL 8</code><code>Docker</code>
+          </div>
+        </div>
+        <div class="stack reveal">
+          <span><b>后端</b> Spring Boot 3.2 · JDK 17</span>
+          <span><b>持久层</b> MyBatis-Plus 3.5</span>
+          <span><b>数据库</b> H2 / MySQL 8</span>
+          <span><b>前端</b> Vue 3 · Vite 5 · Pinia</span>
+          <span><b>图表</b> ECharts 5</span>
+          <span><b>实时</b> Server-Sent Events</span>
+          <span><b>部署</b> Docker Compose · Nginx</span>
+          <span><b>协议</b> MIT</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="data">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <div class="section-kicker">// DEMO &amp; REAL DATA</div>
+          <h2>清楚区分演示数据与真实数据</h2>
+          <p>默认启动是演示模式，便于零依赖运行与回归测试；演示数据与真实数据共用同一套表结构与接口契约，关闭演示组件并录入真实数据后即可切换。</p>
+        </div>
+        <div class="data-grid">
+          <div class="data-card data-card--demo reveal">
+            <h3>演示 / 模拟数据（默认开启）</h3>
+            <p>仅用于展示、答辩与自动化回归，不代表真实产线。</p>
+            <ul>
+              <li><code>sql/seed-data.sql</code>：12 台示例机床、物料/BOM、工艺路线、员工/班次、刀具/点检/保养/毛坯批次与 7 个演示账号。</li>
+              <li><code>DemoDataInitializer</code>：固定随机种子生成 14 天业务流水 —— 36 工单 / 210 工序 / 238 报工 / 228 序列号，以及检验、SPC、追溯、设备等记录。</li>
+              <li><code>MachineSimulator</code>：每 2 秒模拟主轴、进给、负载、坐标、状态与报警，写内存实时态、SSE 与遥测历史。</li>
+              <li>关闭方式：<code>--mes-max.demo-data.enabled=false --mes-max.simulator.enabled=false</code>。</li>
+            </ul>
+          </div>
+          <div class="data-card data-card--real reveal">
+            <h3>真实数据接入（生产）</h3>
+            <p>通过 mysql profile 部署，关闭演示组件后录入本厂数据。</p>
+            <ul>
+              <li>切换 MySQL、配置强 <code>MES_JWT_SECRET</code>，替换示例主数据并修改/停用默认账号。</li>
+              <li>真实业务写入已实现：<code>/order/**</code>、<code>/schedule/**</code>、<code>/dispatch/**</code>、<code>/terminal/**</code>、<code>/qc/**</code>、<code>/tool/**</code>、<code>/equipment/**</code> 等。</li>
+              <li>真实设备采集需实现网关适配：更新 <code>MachineStateRegistry</code>、调用 <code>SseService</code>、写状态日志与 <code>prod_machine_telemetry</code>；仓库未内置 FOCAS / OPC UA / MTConnect / MQTT 驱动。</li>
+              <li>详细字段与步骤见 <a href="https://github.com/Zylcyl/mes-max/blob/main/docs/03-技术架构与数据库设计.md" style="color:#9edcff">技术架构</a> 3.3 节与 <a href="https://github.com/Zylcyl/mes-max/blob/main/docs/06-部署运行手册.md" style="color:#9edcff">部署手册</a> 3.3 节。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="data-note reveal"><b>注意：</b>现有 <code>POST /terminal/machineState</code> 只做人工状态切换，不写遥测也不更新内存实时态；接入真实机床时不要同时开启 <code>MachineSimulator</code>，否则模拟器会覆盖真实状态。</div>
+      </div>
+    </section>
+
+    <section class="section section--alt" id="start">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <div class="section-kicker">// QUICK START</div>
+          <h2>三条命令跑起来</h2>
+          <p>默认后端使用内置 H2 文件库，无需安装数据库；首次启动自动建表、灌入示例主数据并生成演示流水。</p>
+        </div>
+        <div class="start-grid">
+          <div class="code-card reveal">
+            <div class="code-card__head">
+              <span>① 启动后端（H2 演示模式）</span>
+              <button class="copy-btn" type="button" data-copy="cd backend&#10;mvn spring-boot:run">复制</button>
+            </div>
+            <pre><span class="comment"># JDK 17 + Maven 3.8+</span>
+cd backend
+mvn spring-boot:run
+
+<span class="comment"># API: http://localhost:8080/api</span></pre>
+          </div>
+          <div class="code-card reveal">
+            <div class="code-card__head">
+              <span>② 启动前端</span>
+              <button class="copy-btn" type="button" data-copy="cd frontend&#10;npm install&#10;npm run dev">复制</button>
+            </div>
+            <pre><span class="comment"># Node 18+</span>
+cd frontend
+npm install
+npm run dev
+
+<span class="comment"># 打开 http://localhost:5173</span></pre>
+          </div>
+          <div class="code-card reveal">
+            <div class="code-card__head">
+              <span>③ Docker 一键部署</span>
+              <button class="copy-btn" type="button" data-copy="docker compose up -d --build">复制</button>
+            </div>
+            <pre><span class="comment"># MySQL 8 + 后端 + Nginx 前端</span>
+docker compose up -d --build
+
+<span class="comment"># 前端 http://localhost:8888</span></pre>
+          </div>
+        </div>
+        <p class="start-tip">默认账号：<span class="mono">admin / planner / operator / quality / keeper / device / board</span>，演示口令 <span class="mono">mes123456</span>。本页是静态项目展示页，要体验可交互系统请在本地按以上步骤启动。</p>
+      </div>
+    </section>
+
+    <section class="section" id="docs">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <div class="section-kicker">// DOCUMENTATION</div>
+          <h2>完整设计与交付文档</h2>
+          <p>从同类系统调研、需求架构、数据库设计、工业化 UI 规范到接口、部署与测试验收报告，都在仓库内可复跑。</p>
+        </div>
+        <div class="docs">
+          <a class="doc-card reveal" href="https://github.com/Zylcyl/mes-max/blob/main/README.md" target="_blank" rel="noopener">
+            <b>项目总览 README</b><span>定位、技术栈、快速开始、数据来源与验证摘要</span><em>README.md →</em>
+          </a>
+          <a class="doc-card reveal" href="https://github.com/Zylcyl/mes-max/blob/main/docs/01-GitHub同类系统调研报告.md" target="_blank" rel="noopener">
+            <b>同类系统调研报告</b><span>10+ 开源 MES 项目的功能与接入方式对比</span><em>DOC 01 →</em>
+          </a>
+          <a class="doc-card reveal" href="https://github.com/Zylcyl/mes-max/blob/main/docs/02-需求规格与功能架构.md" target="_blank" rel="noopener">
+            <b>需求规格与功能架构</b><span>角色场景、功能清单、主流程与数据边界</span><em>DOC 02 →</em>
+          </a>
+          <a class="doc-card reveal" href="https://github.com/Zylcyl/mes-max/blob/main/docs/03-技术架构与数据库设计.md" target="_blank" rel="noopener">
+            <b>技术架构与数据库设计</b><span>分层架构、真实数据接入、42 张表与指标口径</span><em>DOC 03 →</em>
+          </a>
+          <a class="doc-card reveal" href="https://github.com/Zylcyl/mes-max/blob/main/docs/04-工业化UI设计规范.md" target="_blank" rel="noopener">
+            <b>工业化 UI 设计规范</b><span>HMI/SCADA 视觉语言与自研控件体系</span><em>DOC 04 →</em>
+          </a>
+          <a class="doc-card reveal" href="https://github.com/Zylcyl/mes-max/blob/main/docs/05-接口文档.md" target="_blank" rel="noopener">
+            <b>接口文档</b><span>227 条路由、真实数据接口分类与请求示例</span><em>DOC 05 →</em>
+          </a>
+          <a class="doc-card reveal" href="https://github.com/Zylcyl/mes-max/blob/main/docs/06-部署运行手册.md" target="_blank" rel="noopener">
+            <b>部署运行手册</b><span>快速启动、MySQL / Docker、真实数据部署与常见问题</span><em>DOC 06 →</em>
+          </a>
+          <a class="doc-card reveal" href="https://github.com/Zylcyl/mes-max/blob/main/docs/07-测试与验收报告.md" target="_blank" rel="noopener">
+            <b>测试与验收报告</b><span>冒烟、定向回归、加固验证与原始输出</span><em>DOC 07 →</em>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-foot">
+    <div class="wrap">
+      <span>MES-MAX · 面向 CNC 数控加工行业的制造执行系统 · 个人学习项目，未经过真实车间落地验证</span>
+      <span><a href="https://github.com/Zylcyl/mes-max" target="_blank" rel="noopener">GitHub</a> · <a href="https://github.com/Zylcyl/mes-max/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a> · Copyright (c) 2026 Zylcyl</span>
+    </div>
+  </footer>
+
+  <script src="./showcase.js"></script>
+</body>
+</html>
